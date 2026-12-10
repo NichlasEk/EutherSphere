@@ -24,10 +24,10 @@ $(BUILD)/test_lockstep: tests/test_lockstep.c $(BUILD)/libeuthersphere.a adapter
 	$(CC) $(CFLAGS) tests/test_lockstep.c $(BUILD)/libeuthersphere.a -o $@ $(LDFLAGS)
 
 test: all
-	@./$(BUILD)/euthersphere-server --tcp-port 24900 --udp-port 24901 --http-port 24980 >/tmp/euthersphere-test.log 2>&1 & \
+	@./$(BUILD)/euthersphere-server --tcp-port 24900 --udp-port 24901 --discover-port 24902 --http-port 24980 >/tmp/euthersphere-test.log 2>&1 & \
 	SPID=$$!; \
 	sleep 0.2; \
-	./$(BUILD)/test_lockstep 24900; \
+	./$(BUILD)/test_lockstep 24900 24902; \
 	RC=$$?; \
 	curl -sf http://127.0.0.1:24980/api/status && echo ""; \
 	kill $$SPID 2>/dev/null || true; \

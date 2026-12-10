@@ -23,6 +23,7 @@
   #include <netdb.h>
   #include <netinet/in.h>
   #include <netinet/tcp.h>
+  #include <sys/select.h>
   #include <sys/socket.h>
   #include <unistd.h>
   typedef int es_sock_t;
@@ -77,6 +78,7 @@ static void parse_room_summary(const uint8_t *in, es_room_info_t *r) {
     r->player_count = in[10];
     r->in_match     = in[11];
     r->tick_hz      = es_get_u16(in + 12);
+    r->room_code    = es_get_u16(in + 14);
     memcpy(r->room_name, in + 16,  ES_MAX_NAME - 1);
     memcpy(r->game_id,   in + 48,  ES_MAX_GAME_ID - 1);
     memcpy(r->map_name,  in + 80,  ES_MAX_MAP_NAME - 1);
@@ -340,6 +342,78 @@ int es_poll(es_client_t *c, es_event_t *out_evt) {
     return out_evt->type != ES_EVT_NONE ? 1 : 0;
 }
 
+int es_discover_lan(es_server_info_t *out, int max_servers, uint16_t discover_port, int timeout_ms) {
+    if (!out || max_servers <= 0) return 0;
+    uint16_t dport = discover_port ? discover_port : (uint16_t)ES_DEFAULT_DISCOVER_PORT;
+    if (timeout_ms <= 0) timeout_ms = 250;
+
+    es_sock_t fd = socket(AF_INET, SOCK_DGRAM, 0);
+    if (fd == ES_INVALID_SOCK) return 0;
+
+    int bcast = 1;
+    setsockopt(fd, SOL_SOCKET, SO_BROADCAST, (const char *)&bcast, sizeof(bcast));
+
+    uint8_t req[8];
+    es_put_u32(req + 0, ES_DISCOVER_MAGIC_REQ);
+    es_put_u16(req + 4, (uint16_t)ES_PROTO_VERSION);
+    es_put_u16(req + 6, 0u);
+
+    /* Send UDP broadcast to LAN + direct loopback probe (useful for local PC testing) */
+    struct sockaddr_in dst;
+    memset(&dst, 0, sizeof(dst));
+    dst.sin_family = AF_INET;
+    dst.sin_port = htons(dport);
+    dst.sin_addr.s_addr = htonl(INADDR_BROADCAST);
+    sendto(fd, (const char *)req, sizeof(req), 0, (const struct sockaddr *)&dst, sizeof(dst));
+
+    dst.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    sendto(fd, (const char *)req, sizeof(req), 0, (const struct sockaddr *)&dst, sizeof(dst));
+
+    int found = 0;
+    int remaining = timeout_ms;
+    while (remaining > 0 && found < max_servers) {
+        fd_set rfds;
+        FD_ZERO(&rfds);
+        FD_SET(fd, &rfds);
+        int slice = remaining > 50 ? 50 : remaining;
+        struct timeval tv = { slice / 1000, (slice % 1000) * 1000 };
+        int r = select((int)fd + 1, &rfds, NULL, NULL, &tv);
+        remaining -= slice;
+        if (r <= 0) continue;
+
+        uint8_t rsp[64];
+        struct sockaddr_in from;
+        socklen_t flen = (socklen_t)sizeof(from);
+        ssize_t n = recvfrom(fd, (char *)rsp, sizeof(rsp), 0, (struct sockaddr *)&from, &flen);
+        if (n < 48 || es_get_u32(rsp + 0) != ES_DISCOVER_MAGIC_RSP) continue;
+
+        char ip[48] = {0};
+        inet_ntop(AF_INET, &from.sin_addr, ip, sizeof(ip));
+        uint16_t tport = es_get_u16(rsp + 6);
+
+        /* Deduplicate by (host, tcp_port) */
+        int dup = 0;
+        for (int i = 0; i < found; ++i) {
+            if (strcmp(out[i].host, ip) == 0 && out[i].tcp_port == tport) { dup = 1; break; }
+        }
+        if (dup) continue;
+
+        es_server_info_t *si = &out[found++];
+        memset(si, 0, sizeof(*si));
+        memcpy(si->host, ip, sizeof(si->host) - 1);
+        si->host[sizeof(si->host) - 1] = '\0';
+        si->tcp_port     = tport;
+        si->udp_port     = es_get_u16(rsp + 8);
+        si->http_port    = es_get_u16(rsp + 10);
+        si->peers_online = es_get_u16(rsp + 12);
+        si->rooms_active = es_get_u16(rsp + 14);
+        memcpy(si->server_name, rsp + 16, ES_MAX_NAME - 1);
+    }
+
+    es_close_sock(fd);
+    return found;
+}
+
 int es_list_rooms(es_client_t *c) {
     return cli_send_msg(c, ES_MSG_LIST_ROOMS, NULL, 0u);
 }
@@ -365,6 +439,14 @@ int es_join_room(es_client_t *c, uint32_t room_id, const uint8_t map_hash[ES_MAP
     es_put_u32(buf + 0, room_id);
     if (map_hash) memcpy(buf + 4, map_hash, ES_MAP_HASH_LEN);
     return cli_send_msg(c, ES_MSG_JOIN_ROOM, buf, (uint32_t)sizeof(buf));
+}
+
+int es_join_room_by_code(es_client_t *c, uint16_t room_code, const uint8_t map_hash[ES_MAP_HASH_LEN]) {
+    uint8_t buf[4 + ES_MAP_HASH_LEN];
+    memset(buf, 0, sizeof(buf));
+    es_put_u32(buf + 0, (uint32_t)room_code);
+    if (map_hash) memcpy(buf + 4, map_hash, ES_MAP_HASH_LEN);
+    return cli_send_msg(c, ES_MSG_JOIN_BY_CODE, buf, (uint32_t)sizeof(buf));
 }
 
 int es_leave_room(es_client_t *c) {

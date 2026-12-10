@@ -12,7 +12,11 @@ extern "C" {
 #define ES_PROTO_VERSION        1u
 #define ES_DEFAULT_TCP_PORT     24800u
 #define ES_DEFAULT_UDP_PORT     24801u
+#define ES_DEFAULT_DISCOVER_PORT 24802u
 #define ES_DEFAULT_HTTP_PORT    24880u
+
+#define ES_DISCOVER_MAGIC_REQ   0x51534555u /* "UESQ" */
+#define ES_DISCOVER_MAGIC_RSP   0x52534555u /* "UESR" */
 
 #define ES_MAX_PAYLOAD          8192u
 #define ES_MAX_NAME             32u
@@ -55,6 +59,7 @@ typedef enum {
     ES_MSG_CHAT            = 0x0017,
     ES_MSG_START_MATCH     = 0x0018,
     ES_MSG_MATCH_STARTED   = 0x0019,
+    ES_MSG_JOIN_BY_CODE    = 0x001A,
 
     ES_MSG_LOCKSTEP_TURN   = 0x0020,
     ES_MSG_LOCKSTEP_BUNDLE = 0x0021,
@@ -167,13 +172,23 @@ typedef struct {
     uint8_t  player_count;
     uint8_t  in_match;
     uint16_t tick_hz;
-    uint16_t reserved;
+    uint16_t room_code; /* 4-digit cross-play join code (1000..9999) */
     char     room_name[ES_MAX_NAME];
     char     game_id[ES_MAX_GAME_ID];
     char     map_name[ES_MAX_MAP_NAME];
     uint8_t  map_hash[ES_MAP_HASH_LEN];
     es_player_slot_t players[ES_MAX_ROOM_PLAYERS];
 } es_room_info_t;
+
+typedef struct {
+    char     host[48];
+    char     server_name[ES_MAX_NAME];
+    uint16_t tcp_port;
+    uint16_t udp_port;
+    uint16_t http_port;
+    uint16_t peers_online;
+    uint16_t rooms_active;
+} es_server_info_t;
 
 /* UDP header is 24 bytes */
 #define ES_UDP_HEADER_SIZE      24u

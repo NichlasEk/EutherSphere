@@ -95,12 +95,17 @@ uint32_t es_get_peer_id(const es_client_t *c);
 /* Non-blocking poll: returns 1 if an event was written to *out_evt, 0 if none, -1 on disconnect */
 int  es_poll(es_client_t *c, es_event_t *out_evt);
 
+/* LAN Auto-Discovery: broadcasts UDP probe on discover_port (0 = default 24802)
+ * and returns the number of EutherSphere servers found (0..max_servers). */
+int  es_discover_lan(es_server_info_t *out, int max_servers, uint16_t discover_port, int timeout_ms);
+
 /* Lobby & Room API */
 int  es_list_rooms(es_client_t *c);
 int  es_create_room(es_client_t *c, const char *room_name, const char *game_id,
                     const char *map_name, const uint8_t map_hash[ES_MAP_HASH_LEN],
                     es_net_mode_t mode, uint8_t max_players, uint16_t tick_hz);
 int  es_join_room(es_client_t *c, uint32_t room_id, const uint8_t map_hash[ES_MAP_HASH_LEN]);
+int  es_join_room_by_code(es_client_t *c, uint16_t room_code, const uint8_t map_hash[ES_MAP_HASH_LEN]);
 int  es_leave_room(es_client_t *c);
 int  es_set_ready(es_client_t *c, int ready);
 int  es_send_chat(es_client_t *c, const char *text);

@@ -77,6 +77,7 @@ typedef struct {
     uint8_t         max_players;
     uint8_t         in_match;
     uint16_t        tick_hz;
+    uint16_t        room_code;
     char            room_name[ES_MAX_NAME];
     char            game_id[ES_MAX_GAME_ID];
     char            map_name[ES_MAX_MAP_NAME];
@@ -100,9 +101,24 @@ static uint64_t  g_stat_vlan_frames = 0;
 static uint64_t  g_stat_udp_packets = 0;
 static uint64_t  g_stat_desyncs = 0;
 
-static uint16_t  g_tcp_port  = (uint16_t)ES_DEFAULT_TCP_PORT;
-static uint16_t  g_udp_port  = (uint16_t)ES_DEFAULT_UDP_PORT;
-static uint16_t  g_http_port = (uint16_t)ES_DEFAULT_HTTP_PORT;
+static uint16_t  g_tcp_port      = (uint16_t)ES_DEFAULT_TCP_PORT;
+static uint16_t  g_udp_port      = (uint16_t)ES_DEFAULT_UDP_PORT;
+static uint16_t  g_discover_port = (uint16_t)ES_DEFAULT_DISCOVER_PORT;
+static uint16_t  g_http_port     = (uint16_t)ES_DEFAULT_HTTP_PORT;
+static char      g_server_name[ES_MAX_NAME] = "EutherSphere LAN Relay";
+
+static uint16_t alloc_room_code(uint32_t room_id) {
+    uint32_t seed = (uint32_t)time(NULL) ^ (room_id * 2654435761u) ^ (uint32_t)(g_stat_lockstep_bundles * 17u);
+    for (int attempt = 0; attempt < 64; ++attempt) {
+        uint16_t code = (uint16_t)(1000u + ((seed + (uint32_t)attempt * 37u) % 9000u));
+        int used = 0;
+        for (uint32_t i = 0; i < ES_MAX_ROOMS; ++i) {
+            if (g_rooms[i].active && g_rooms[i].room_code == code) { used = 1; break; }
+        }
+        if (!used) return code;
+    }
+    return (uint16_t)(1000u + (room_id % 9000u));
+}
 
 static void handle_signal(int sig) {
     (void)sig;
@@ -179,7 +195,7 @@ static size_t serialize_room_summary(uint8_t *out, const es_room_t *r) {
     out[10] = room_player_count(r);
     out[11] = r->in_match;
     es_put_u16(out + 12, r->tick_hz);
-    es_put_u16(out + 14, 0u);
+    es_put_u16(out + 14, r->room_code);
     memcpy(out + 16,  r->room_name, ES_MAX_NAME);
     memcpy(out + 48,  r->game_id,   ES_MAX_GAME_ID);
     memcpy(out + 80,  r->map_name,  ES_MAX_MAP_NAME);
@@ -406,6 +422,7 @@ static void handle_message(int pidx, uint16_t type, const uint8_t *data, uint32_
         memset(r, 0, sizeof(*r));
         r->active = 1;
         r->room_id = g_next_room_id++;
+        r->room_code = alloc_room_code(r->room_id);
         r->host_peer_id = p->peer_id;
         r->mode = data[0] ? data[0] : (uint8_t)ES_MODE_LOCKSTEP;
         r->max_players = data[1];
@@ -424,23 +441,29 @@ static void handle_message(int pidx, uint16_t type, const uint8_t *data, uint32_
         p->slot = 0;
         p->ready = 1;
 
-        printf("[room] #%u '%s' created by '%s' [%s] (game=%s mode=%s map=%s)\n",
-               r->room_id, r->room_name, p->name, es_platform_name(p->platform),
+        printf("[room] #%u [CODE %u] '%s' created by '%s' [%s] (game=%s mode=%s map=%s)\n",
+               r->room_id, r->room_code, r->room_name, p->name, es_platform_name(p->platform),
                r->game_id, es_mode_name(r->mode), r->map_name);
         broadcast_room_state(free_idx);
         break;
     }
 
-    case ES_MSG_JOIN_ROOM: {
+    case ES_MSG_JOIN_ROOM:
+    case ES_MSG_JOIN_BY_CODE: {
         if (len < 4 + ES_MAP_HASH_LEN) {
             send_error(p, ES_ERR_BAD_PACKET, "JOIN_ROOM too short");
             return;
         }
-        uint32_t rid = es_get_u32(data);
+        uint32_t key = es_get_u32(data);
         const uint8_t *mhash = data + 4;
         int ridx = -1;
         for (uint32_t i = 0; i < ES_MAX_ROOMS; ++i) {
-            if (g_rooms[i].active && g_rooms[i].room_id == rid) { ridx = (int)i; break; }
+            if (!g_rooms[i].active) continue;
+            if ((type == ES_MSG_JOIN_ROOM && g_rooms[i].room_id == key) ||
+                (type == ES_MSG_JOIN_BY_CODE && g_rooms[i].room_code == (uint16_t)key)) {
+                ridx = (int)i;
+                break;
+            }
         }
         if (ridx < 0) {
             send_error(p, ES_ERR_ROOM_NOT_FOUND, "Room not found");
@@ -670,18 +693,46 @@ static void handle_udp_packet(es_sock_t udp_fd) {
     g_stat_udp_packets++;
 }
 
+static void handle_discover_packet(es_sock_t disc_fd) {
+    uint8_t req[64];
+    struct sockaddr_in from;
+    socklen_t from_len = (socklen_t)sizeof(from);
+    ssize_t n = recvfrom(disc_fd, (char *)req, sizeof(req), 0, (struct sockaddr *)&from, &from_len);
+    if (n < 4) return;
+    if (es_get_u32(req) != ES_DISCOVER_MAGIC_REQ) return;
+
+    uint16_t peers_online = 0, rooms_active = 0;
+    for (uint32_t i = 0; i < ES_MAX_PEERS; ++i) if (g_peers[i].active) peers_online++;
+    for (uint32_t i = 0; i < ES_MAX_ROOMS; ++i) if (g_rooms[i].active) rooms_active++;
+
+    /* Response: magic(4) ver(2) tcp_port(2) udp_port(2) http_port(2) peers(2) rooms(2) name(32) = 48 bytes */
+    uint8_t rsp[48];
+    memset(rsp, 0, sizeof(rsp));
+    es_put_u32(rsp + 0,  ES_DISCOVER_MAGIC_RSP);
+    es_put_u16(rsp + 4,  (uint16_t)ES_PROTO_VERSION);
+    es_put_u16(rsp + 6,  g_tcp_port);
+    es_put_u16(rsp + 8,  g_udp_port);
+    es_put_u16(rsp + 10, g_http_port);
+    es_put_u16(rsp + 12, peers_online);
+    es_put_u16(rsp + 14, rooms_active);
+    memcpy(rsp + 16, g_server_name, ES_MAX_NAME - 1);
+
+    sendto(disc_fd, (const char *)rsp, sizeof(rsp), 0, (const struct sockaddr *)&from, from_len);
+}
+
 static size_t build_status_json(char *out, size_t cap) {
     uint32_t peers_online = 0, rooms_active = 0;
     for (uint32_t i = 0; i < ES_MAX_PEERS; ++i) if (g_peers[i].active) peers_online++;
     for (uint32_t i = 0; i < ES_MAX_ROOMS; ++i) if (g_rooms[i].active) rooms_active++;
 
     size_t n = (size_t)snprintf(out, cap,
-        "{\"name\":\"EutherSphere\",\"version\":\"0.1.0\","
-        "\"uptime_sec\":%lld,\"tcp_port\":%u,\"udp_port\":%u,"
+        "{\"name\":\"%s\",\"version\":\"0.2.0\","
+        "\"uptime_sec\":%lld,\"tcp_port\":%u,\"udp_port\":%u,\"discover_port\":%u,"
         "\"peers_online\":%u,\"rooms_active\":%u,"
         "\"lockstep_bundles\":%llu,\"vlan_frames\":%llu,"
         "\"udp_packets\":%llu,\"desyncs\":%llu,\"rooms\":[",
-        (long long)(time(NULL) - g_start_time), g_tcp_port, g_udp_port,
+        g_server_name,
+        (long long)(time(NULL) - g_start_time), g_tcp_port, g_udp_port, g_discover_port,
         peers_online, rooms_active,
         (unsigned long long)g_stat_lockstep_bundles,
         (unsigned long long)g_stat_vlan_frames,
@@ -693,9 +744,9 @@ static size_t build_status_json(char *out, size_t cap) {
         if (!g_rooms[i].active) continue;
         es_room_t *r = &g_rooms[i];
         n += (size_t)snprintf(out + n, cap - n,
-            "%s{\"id\":%u,\"name\":\"%s\",\"game\":\"%s\",\"map\":\"%s\","
+            "%s{\"id\":%u,\"code\":%u,\"name\":\"%s\",\"game\":\"%s\",\"map\":\"%s\","
             "\"mode\":\"%s\",\"players\":%u,\"max_players\":%u,\"in_match\":%s,\"tick\":%u}",
-            first ? "" : ",", r->room_id, r->room_name, r->game_id, r->map_name,
+            first ? "" : ",", r->room_id, r->room_code, r->room_name, r->game_id, r->map_name,
             es_mode_name(r->mode), room_player_count(r), r->max_players,
             r->in_match ? "true" : "false", r->current_tick);
         first = 0;
@@ -716,40 +767,104 @@ static size_t build_status_json(char *out, size_t cap) {
 }
 
 static const char *DASHBOARD_HTML =
-    "<!doctype html><html><head><meta charset='utf-8'>"
-    "<title>EutherSphere Live Relay</title>"
+    "<!doctype html><html lang='en'><head><meta charset='utf-8'>"
+    "<meta name='viewport' content='width=device-width,initial-scale=1'>"
+    "<title>EutherSphere // Cross-Play Orbital Relay</title>"
     "<style>"
-    "body{background:#090d16;color:#e2e8f0;font-family:system-ui,sans-serif;margin:0;padding:24px;}"
-    "h1{color:#38bdf8;margin:0 0 4px 0;letter-spacing:1px;} .sub{color:#94a3b8;margin-bottom:20px;}"
-    ".grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:12px;margin-bottom:24px;}"
-    ".card{background:#111827;border:1px solid #1e293b;border-radius:10px;padding:14px;}"
-    ".val{font-size:26px;font-weight:700;color:#38bdf8;} .lbl{font-size:12px;color:#94a3b8;text-transform:uppercase;}"
-    "table{width:100%;border-collapse:collapse;background:#111827;border-radius:10px;overflow:hidden;margin-bottom:20px;}"
-    "th,td{padding:10px 14px;border-bottom:1px solid #1e293b;text-align:left;font-size:14px;}"
-    "th{color:#94a3b8;font-size:12px;text-transform:uppercase;}"
-    ".tag{padding:2px 8px;border-radius:99px;font-size:12px;font-weight:600;}"
-    ".ps4{background:#1d4ed8;color:#fff;} .pc{background:#047857;color:#fff;} .mode{background:#334155;color:#38bdf8;}"
+    ":root{--bg:#040711;--card:rgba(13,21,38,.78);--border:rgba(56,189,248,.22);--cyan:#38bdf8;--mint:#34d399;--ps4:#3b82f6;--amber:#fbbf24;--text:#e2e8f0;--muted:#94a3b8;}"
+    "*{box-sizing:border-box;} body{margin:0;background:var(--bg);color:var(--text);font-family:'Segoe UI',system-ui,sans-serif;overflow-x:hidden;}"
+    "#bg{position:fixed;inset:0;z-index:0;pointer-events:none;}"
+    ".wrap{position:relative;z-index:1;max-width:1160px;margin:0 auto;padding:24px 20px 48px;}"
+    ".hero{display:flex;align-items:center;justify-content:space-between;gap:20px;flex-wrap:wrap;padding:20px 24px;"
+    "background:linear-gradient(135deg,rgba(14,27,52,.88),rgba(8,14,28,.85));border:1px solid var(--border);border-radius:16px;"
+    "box-shadow:0 0 40px rgba(56,189,248,.12),inset 0 1px 0 rgba(255,255,255,.06);backdrop-filter:blur(10px);margin-bottom:22px;}"
+    ".brand{display:flex;align-items:center;gap:16px;}"
+    ".title{font-size:28px;font-weight:800;letter-spacing:2px;background:linear-gradient(90deg,#38bdf8,#818cf8,#34d399);-webkit-background-clip:text;color:transparent;margin:0;}"
+    ".sub{color:var(--muted);font-size:13px;margin-top:3px;}"
+    ".live{display:flex;align-items:center;gap:8px;padding:8px 14px;border-radius:999px;background:rgba(16,185,129,.14);border:1px solid rgba(52,211,153,.4);font-size:13px;font-weight:600;color:var(--mint);}"
+    ".dot{width:9px;height:9px;border-radius:50%;background:var(--mint);box-shadow:0 0 10px var(--mint);animation:pulse 1.6s infinite;}"
+    "@keyframes pulse{0%,100%{opacity:1;transform:scale(1);}50%{opacity:.4;transform:scale(1.35);}}"
+    ".topgrid{display:grid;grid-template-columns:280px 1fr;gap:18px;margin-bottom:22px;}"
+    "@media(max-width:820px){.topgrid{grid-template-columns:1fr;}}"
+    ".radar-card{background:var(--card);border:1px solid var(--border);border-radius:14px;padding:14px;text-align:center;backdrop-filter:blur(8px);}"
+    "#radar{width:240px;height:240px;display:block;margin:0 auto;}"
+    ".stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(145px,1fr));gap:12px;align-content:start;}"
+    ".card{background:var(--card);border:1px solid var(--border);border-radius:14px;padding:16px;backdrop-filter:blur(8px);transition:transform .15s,border-color .15s;}"
+    ".card:hover{transform:translateY(-2px);border-color:rgba(56,189,248,.55);}"
+    ".val{font-size:28px;font-weight:800;color:var(--cyan);font-variant-numeric:tabular-nums;}"
+    ".lbl{font-size:11px;color:var(--muted);text-transform:uppercase;letter-spacing:1px;margin-top:4px;}"
+    ".panel{background:var(--card);border:1px solid var(--border);border-radius:14px;overflow:hidden;margin-bottom:20px;backdrop-filter:blur(8px);}"
+    ".phdr{display:flex;justify-content:space-between;align-items:center;padding:12px 18px;background:rgba(15,23,42,.75);border-bottom:1px solid var(--border);}"
+    ".phdr h3{margin:0;font-size:13px;letter-spacing:1.5px;text-transform:uppercase;color:var(--cyan);}"
+    "table{width:100%;border-collapse:collapse;} th,td{padding:11px 16px;border-bottom:1px solid rgba(30,41,59,.7);text-align:left;font-size:13.5px;}"
+    "th{color:var(--muted);font-size:11px;text-transform:uppercase;letter-spacing:.8px;} tr:last-child td{border-bottom:none;}"
+    ".tag{display:inline-block;padding:3px 10px;border-radius:999px;font-size:11px;font-weight:700;letter-spacing:.5px;}"
+    ".ps4{background:linear-gradient(90deg,#1d4ed8,#2563eb);color:#fff;box-shadow:0 0 10px rgba(37,99,235,.45);}"
+    ".pc{background:linear-gradient(90deg,#059669,#10b981);color:#fff;box-shadow:0 0 10px rgba(16,185,129,.4);}"
+    ".mode{background:rgba(56,189,248,.16);border:1px solid rgba(56,189,248,.35);color:var(--cyan);}"
+    ".code{background:rgba(251,191,36,.15);border:1px solid rgba(251,191,36,.45);color:var(--amber);font-family:monospace;font-size:13px;cursor:pointer;}"
+    ".code:hover{background:rgba(251,191,36,.28);}"
+    ".foot{text-align:center;color:#475569;font-size:12px;margin-top:12px;}"
     "</style></head><body>"
-    "<h1>EUTHERSPHERE</h1><div class='sub'>Cross-Play PC &harr; PS4 Relay &amp; Lockstep Server (Pure C99)</div>"
-    "<div class='grid' id='stats'></div>"
-    "<h3>Active Rooms</h3><table><thead><tr><th>ID</th><th>Room</th><th>Game</th><th>Map</th><th>Mode</th><th>Players</th><th>Status</th></tr></thead><tbody id='rooms'></tbody></table>"
-    "<h3>Connected Peers</h3><table><thead><tr><th>ID</th><th>Player</th><th>Platform</th><th>Game</th><th>IP</th></tr></thead><tbody id='peers'></tbody></table>"
+    "<canvas id='bg'></canvas>"
+    "<div class='wrap'>"
+    "<div class='hero'><div class='brand'>"
+    "<svg width='52' height='52' viewBox='0 0 64 64'>"
+    "<defs><radialGradient id='g' cx='35%' cy='30%' r='70%'><stop offset='0%' stop-color='#7dd3fc'/><stop offset='55%' stop-color='#0284c7'/><stop offset='100%' stop-color='#0f172a'/></radialGradient></defs>"
+    "<circle cx='32' cy='32' r='16' fill='url(#g)' stroke='#38bdf8' stroke-width='1.5'/>"
+    "<ellipse cx='32' cy='32' rx='28' ry='10' fill='none' stroke='#38bdf8' stroke-width='1.6' transform='rotate(-22 32 32)' opacity='.85'/>"
+    "<ellipse cx='32' cy='32' rx='26' ry='9' fill='none' stroke='#34d399' stroke-width='1.2' transform='rotate(28 32 32)' opacity='.7'/>"
+    "<circle cx='56' cy='23' r='3.5' fill='#34d399'/><circle cx='9' cy='41' r='3.5' fill='#3b82f6'/>"
+    "</svg>"
+    "<div><h1 class='title'>EUTHERSPHERE</h1>"
+    "<div class='sub' id='subtitle'>Cross-Play PC &harr; PS4 Orbital Relay &amp; Lockstep Engine (Pure C99)</div></div></div>"
+    "<div class='live'><span class='dot'></span><span id='ports'>ONLINE</span></div></div>"
+    "<div class='topgrid'>"
+    "<div class='radar-card'><canvas id='radar' width='240' height='240'></canvas>"
+    "<div class='lbl' style='margin-top:6px'>LIVE LAN / WAN PEER ORBIT</div></div>"
+    "<div class='stats' id='stats'></div></div>"
+    "<div class='panel'><div class='phdr'><h3>Active Cross-Play Rooms</h3><span class='lbl'>Click code to copy</span></div>"
+    "<table><thead><tr><th>Room</th><th>Join Code</th><th>Game</th><th>Map</th><th>Mode</th><th>Players</th><th>Status</th></tr></thead><tbody id='rooms'></tbody></table></div>"
+    "<div class='panel'><div class='phdr'><h3>Connected Commanders</h3><span class='lbl'>LAN Auto-Discovery Active</span></div>"
+    "<table><thead><tr><th>Peer</th><th>Commander</th><th>Platform</th><th>Game</th><th>Endpoint</th></tr></thead><tbody id='peers'></tbody></table></div>"
+    "<div class='foot'>EutherSphere v0.2.0 &bull; Zero-Copyright Pure C99 Cross-Play Middleware &bull; github.com/NichlasEk/EutherSphere</div>"
+    "</div>"
     "<script>"
+    "const bg=document.getElementById('bg'),bctx=bg.getContext('2d');let stars=[];"
+    "function resize(){bg.width=innerWidth;bg.height=innerHeight;stars=Array.from({length:90},()=>({x:Math.random()*bg.width,y:Math.random()*bg.height,r:Math.random()*1.6+.3,v:Math.random()*.25+.05}));}"
+    "resize();addEventListener('resize',resize);"
+    "const rc=document.getElementById('radar'),rctx=rc.getContext('2d');let livePeers=[],ang=0;"
+    "function anim(){"
+    "  bctx.clearRect(0,0,bg.width,bg.height);"
+    "  for(const s of stars){s.y+=s.v;if(s.y>bg.height)s.y=0;bctx.fillStyle='rgba(148,210,255,0.45)';bctx.beginPath();bctx.arc(s.x,s.y,s.r,0,6.28);bctx.fill();}"
+    "  rctx.clearRect(0,0,240,240);const cx=120,cy=120;ang+=0.018;"
+    "  [34,66,98].forEach(r=>{rctx.strokeStyle='rgba(56,189,248,0.22)';rctx.lineWidth=1;rctx.beginPath();rctx.arc(cx,cy,r,0,6.28);rctx.stroke();});"
+    "  const grad=rctx.createRadialGradient(cx,cy,4,cx,cy,100);grad.addColorStop(0,'rgba(56,189,248,0.35)');grad.addColorStop(1,'rgba(56,189,248,0)');"
+    "  rctx.fillStyle=grad;rctx.beginPath();rctx.moveTo(cx,cy);rctx.arc(cx,cy,100,ang,ang+0.55);rctx.closePath();rctx.fill();"
+    "  rctx.fillStyle='#38bdf8';rctx.beginPath();rctx.arc(cx,cy,5,0,6.28);rctx.fill();"
+    "  const pts=livePeers.map((p,i)=>{const a=(i/Math.max(1,livePeers.length))*6.28+ang*0.35,rr=66+(i%2)*28;return{x:cx+Math.cos(a)*rr,y:cy+Math.sin(a)*rr,p};});"
+    "  for(const q of pts){rctx.strokeStyle='rgba(52,211,153,0.35)';rctx.beginPath();rctx.moveTo(cx,cy);rctx.lineTo(q.x,q.y);rctx.stroke();"
+    "    rctx.fillStyle=q.p.platform==='PS4'?'#3b82f6':'#34d399';rctx.beginPath();rctx.arc(q.x,q.y,5.5,0,6.28);rctx.fill();"
+    "    rctx.fillStyle='#e2e8f0';rctx.font='10px sans-serif';rctx.fillText(q.p.platform,q.x+8,q.y+3);}"
+    "  requestAnimationFrame(anim);} anim();"
+    "function copyCode(c){navigator.clipboard&&navigator.clipboard.writeText(String(c));}"
     "async function refresh(){"
-    "  const d=await (await fetch('/api/status')).json();"
+    "  const d=await (await fetch('/api/status')).json();livePeers=d.peers||[];"
+    "  document.getElementById('subtitle').textContent=d.name+' — v'+d.version+' (LAN Auto-Discovery UDP :'+d.discover_port+')';"
+    "  document.getElementById('ports').textContent='TCP :'+d.tcp_port+'  UDP :'+d.udp_port;"
     "  document.getElementById('stats').innerHTML="
-    "    [['Peers Online',d.peers_online],['Active Rooms',d.rooms_active],['Lockstep Bundles',d.lockstep_bundles],"
-    "     ['VLAN Frames',d.vlan_frames],['UDP Packets',d.udp_packets],['Uptime (s)',d.uptime_sec]]"
+    "    [['Commanders Online',d.peers_online],['Active Rooms',d.rooms_active],['Lockstep Bundles',d.lockstep_bundles],"
+    "     ['VLAN Frames',d.vlan_frames],['UDP Relayed',d.udp_packets],['Uptime (s)',d.uptime_sec]]"
     "    .map(([l,v])=>`<div class='card'><div class='val'>${v}</div><div class='lbl'>${l}</div></div>`).join('');"
     "  document.getElementById('rooms').innerHTML=d.rooms.length?d.rooms.map(r=>"
-    "    `<tr><td>#${r.id}</td><td>${r.name}</td><td>${r.game}</td><td>${r.map}</td>"
-    "     <td><span class='tag mode'>${r.mode}</span></td><td>${r.players}/${r.max_players}</td>"
-    "     <td>${r.in_match?'IN MATCH (tick '+r.tick+')':'LOBBY'}</td></tr>`).join('')"
-    "    :'<tr><td colspan=7 style=\"color:#64748b\">No active rooms</td></tr>';"
+    "    `<tr><td><b>#${r.id}</b> ${r.name}</td><td><span class='tag code' onclick='copyCode(${r.code})' title='Click to copy'>CODE ${r.code}</span></td>"
+    "     <td>${r.game}</td><td>${r.map}</td><td><span class='tag mode'>${r.mode}</span></td><td>${r.players}/${r.max_players}</td>"
+    "     <td>${r.in_match?'<span style=\"color:#34d399\">IN MATCH (T'+r.tick+')</span>':'LOBBY'}</td></tr>`).join('')"
+    "    :'<tr><td colspan=7 style=\"color:#64748b;text-align:center\">No active rooms yet — press L3+R3 &rarr; EUTHERSPHERE on PS4!</td></tr>';"
     "  document.getElementById('peers').innerHTML=d.peers.length?d.peers.map(p=>"
-    "    `<tr><td>#${p.id}</td><td>${p.name}</td><td><span class='tag ${p.platform==='PS4'?'ps4':'pc'}'>${p.platform}</span></td>"
-    "     <td>${p.game}</td><td>${p.ip}</td></tr>`).join('')"
-    "    :'<tr><td colspan=5 style=\"color:#64748b\">No peers connected</td></tr>';"
+    "    `<tr><td>#${p.id}</td><td><b>${p.name}</b></td><td><span class='tag ${p.platform==='PS4'?'ps4':'pc'}'>${p.platform}</span></td>"
+    "     <td>${p.game}</td><td style='font-family:monospace;color:#94a3b8'>${p.ip}</td></tr>`).join('')"
+    "    :'<tr><td colspan=5 style=\"color:#64748b;text-align:center\">Waiting for PC &amp; PS4 commanders...</td></tr>';"
     "}"
     "refresh(); setInterval(refresh, 1500);"
     "</script></body></html>";
@@ -804,9 +919,11 @@ static es_sock_t create_listener(int type, uint16_t port) {
 
 int main(int argc, char **argv) {
     for (int i = 1; i + 1 < argc; ++i) {
-        if (strcmp(argv[i], "--tcp-port") == 0)  g_tcp_port  = (uint16_t)atoi(argv[++i]);
-        else if (strcmp(argv[i], "--udp-port") == 0)  g_udp_port  = (uint16_t)atoi(argv[++i]);
-        else if (strcmp(argv[i], "--http-port") == 0) g_http_port = (uint16_t)atoi(argv[++i]);
+        if (strcmp(argv[i], "--tcp-port") == 0)       g_tcp_port      = (uint16_t)atoi(argv[++i]);
+        else if (strcmp(argv[i], "--udp-port") == 0)  g_udp_port      = (uint16_t)atoi(argv[++i]);
+        else if (strcmp(argv[i], "--discover-port") == 0) g_discover_port = (uint16_t)atoi(argv[++i]);
+        else if (strcmp(argv[i], "--http-port") == 0) g_http_port     = (uint16_t)atoi(argv[++i]);
+        else if (strcmp(argv[i], "--name") == 0)      snprintf(g_server_name, sizeof(g_server_name), "%s", argv[++i]);
     }
 
 #ifdef _WIN32
@@ -823,6 +940,7 @@ int main(int argc, char **argv) {
 
     es_sock_t tcp_fd  = create_listener(SOCK_STREAM, g_tcp_port);
     es_sock_t udp_fd  = create_listener(SOCK_DGRAM,  g_udp_port);
+    es_sock_t disc_fd = create_listener(SOCK_DGRAM,  g_discover_port);
     es_sock_t http_fd = create_listener(SOCK_STREAM, g_http_port);
 
     if (tcp_fd == ES_INVALID_SOCK || udp_fd == ES_INVALID_SOCK) {
@@ -831,9 +949,11 @@ int main(int argc, char **argv) {
     }
 
     printf("==================================================\n");
-    printf("  EutherSphere v0.1.0 (Pure C99 Cross-Play Relay)\n");
+    printf("  EutherSphere v0.2.0 — %s\n", g_server_name);
     printf("  TCP Control / Lockstep : 0.0.0.0:%u\n", g_tcp_port);
     printf("  UDP Gameplay Relay     : 0.0.0.0:%u\n", g_udp_port);
+    if (disc_fd != ES_INVALID_SOCK)
+        printf("  LAN Auto-Discovery     : UDP :%u\n", g_discover_port);
     if (http_fd != ES_INVALID_SOCK)
         printf("  Web Dashboard          : http://localhost:%u/\n", g_http_port);
     printf("==================================================\n");
@@ -845,6 +965,10 @@ int main(int argc, char **argv) {
         FD_SET(tcp_fd, &rfds);
         FD_SET(udp_fd, &rfds);
         es_sock_t max_fd = (tcp_fd > udp_fd) ? tcp_fd : udp_fd;
+        if (disc_fd != ES_INVALID_SOCK) {
+            FD_SET(disc_fd, &rfds);
+            if (disc_fd > max_fd) max_fd = disc_fd;
+        }
         if (http_fd != ES_INVALID_SOCK) {
             FD_SET(http_fd, &rfds);
             if (http_fd > max_fd) max_fd = http_fd;
@@ -890,6 +1014,10 @@ int main(int argc, char **argv) {
             handle_udp_packet(udp_fd);
         }
 
+        if (disc_fd != ES_INVALID_SOCK && FD_ISSET(disc_fd, &rfds)) {
+            handle_discover_packet(disc_fd);
+        }
+
         if (http_fd != ES_INVALID_SOCK && FD_ISSET(http_fd, &rfds)) {
             es_sock_t hfd = accept(http_fd, NULL, NULL);
             if (hfd != ES_INVALID_SOCK) handle_http_client(hfd);
@@ -908,6 +1036,7 @@ int main(int argc, char **argv) {
     }
     es_close_sock(tcp_fd);
     es_close_sock(udp_fd);
+    if (disc_fd != ES_INVALID_SOCK) es_close_sock(disc_fd);
     if (http_fd != ES_INVALID_SOCK) es_close_sock(http_fd);
 #ifdef _WIN32
     WSACleanup();

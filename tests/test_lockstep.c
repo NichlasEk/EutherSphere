@@ -35,7 +35,17 @@ static int wait_event(es_client_t *c, es_event_type_t want, es_event_t *out) {
 
 int main(int argc, char **argv) {
     uint16_t port = (argc > 1) ? (uint16_t)atoi(argv[1]) : (uint16_t)ES_DEFAULT_TCP_PORT;
+    uint16_t dport = (argc > 2) ? (uint16_t)atoi(argv[2]) : (uint16_t)ES_DEFAULT_DISCOVER_PORT;
     const char *host = "127.0.0.1";
+
+    printf("[test] 0. Testing LAN Auto-Discovery (UDP :%u)...\n", dport);
+    es_server_info_t found[4];
+    int nfound = es_discover_lan(found, 4, dport, 250);
+    assert(nfound >= 1);
+    assert(found[0].tcp_port == port);
+    host = found[0].host;
+    printf("       OK: auto-discovered '%s' at %s:%u (http=%u)\n",
+           found[0].server_name, found[0].host, found[0].tcp_port, found[0].http_port);
 
     es_client_t *pc  = es_client_create();
     es_client_t *ps4 = es_client_create();
@@ -61,16 +71,18 @@ int main(int argc, char **argv) {
                           map_hash, ES_MODE_LOCKSTEP, 2, ES_SC2_TICK_HZ) == 0);
     assert(wait_event(pc, ES_EVT_ROOM_STATE, &ev) == 1);
     uint32_t room_id = ev.u.room_state.room_id;
-    printf("       OK: room #%u '%s' created\n", room_id, ev.u.room_state.room_name);
+    uint16_t room_code = ev.u.room_state.room_code;
+    assert(room_code >= 1000u && room_code <= 9999u);
+    printf("       OK: room #%u [CODE %u] '%s' created\n", room_id, room_code, ev.u.room_state.room_name);
 
     printf("[test] 3. Verifying map SHA-256 mismatch rejection...\n");
-    assert(es_join_room(ps4, room_id, bad_hash) == 0);
+    assert(es_join_room_by_code(ps4, room_code, bad_hash) == 0);
     assert(wait_event(ps4, ES_EVT_ERROR, &ev) == 1);
     assert(ev.u.error.code == ES_ERR_MAP_HASH_MISMATCH);
     printf("       OK: rejected mismatched map (%s)\n", ev.u.error.message);
 
-    printf("[test] 4. PS4 joins with matching map hash + chat...\n");
-    assert(es_join_room(ps4, room_id, map_hash) == 0);
+    printf("[test] 4. PS4 joins via 4-digit CODE %u + matching map hash + chat...\n", room_code);
+    assert(es_join_room_by_code(ps4, room_code, map_hash) == 0);
     assert(wait_event(ps4, ES_EVT_ROOM_STATE, &ev) == 1);
     assert(ev.u.room_state.player_count == 2);
     assert(wait_event(pc, ES_EVT_ROOM_STATE, &ev) == 1);
