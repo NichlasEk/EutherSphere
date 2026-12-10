@@ -37,11 +37,31 @@ Only ~12 methods differ between Single-Player (`CLocalNetSession`) and Full Mult
 | `[28]` | `+0x70` | `0x00ed3790` | `0x00ed52e0` | `GetLocalPlayerSlot()` (`0` for single-player; `es_local_slot` for EutherSphere!) |
 | `[31]` | `+0x7c` | `0x00ed5110` | `0x00ed53a0` | `~INetSession(bool deleteSelf)` |
 
-## 4. EutherSphere `CEutherSphereNetSession` Plan
+## 4. Verified `CNetMessage` Wire Serializer & Deserializer
 
-Because SC2 routes **every** gameplay command and lockstep turn barrier through `0x02f77054`, plugging EutherSphere into SC2 requires implementing only **4 core hooks** on top of `CLocalNetSession`:
+Extracted directly from `CBattleNetSession::SendCommand` (`fn_00ed4890`) and `CBattleNetSession::OnRecv` (`L_00ed4eb4`):
 
-1. **`SendCommand` (`vtable[23]`):** Serialize `CNetMessage` using SC2's existing serializer (from `fn_00ed4890`) into the current tick's outgoing buffer.
+### Serialize (`CNetMessage *msg` → `uint8_t out_buf[0x384]`)
+- `CBitWriter` struct (32 B, stack-allocated):
+  - `*(writer + 0) = 0x0148ca24` → call `fn_00bf2100(writer, out_buf, 0x384)`
+  - `*(writer + 0) = 0x014a0ca8`, `*(writer + 16) = out_buf`, `*(writer + 20) = 0x384`
+- Call **`fn_0132dba0(ecx = writer, edx = msg, arg0 = 0)`**
+- Flush via `fn_00bf20d0(ecx = writer)`
+- Exact byte count: `byte_len = (*(writer + 12) + 7) >> 3`
+
+### Deserialize (`uint8_t in_buf[byte_len]` → `CNetMessage *out_msg` → `rxQueue`)
+- `CBitReader` struct (32 B, stack-allocated):
+  - `*(reader + 0) = 0x0148ca38` → call `fn_00bf2100(reader, in_buf, byte_len)`
+- Call **`fn_0132dc00(ecx = reader, edx = &out_msg, arg0 = 0)`**
+- If `eax == 0 && out_msg != 0`:
+  - Stamp sender slot: `*(uint8_t *)(out_msg + 0x18) = entry.slot`
+  - Push to `rxQueue`: `fn_00ed5650(ecx = session + 0x1cc, out_msg)`
+
+## 5. EutherSphere `CEutherSphereNetSession` Plan (`0xF20F0200` Vtable Hook)
+
+Because SC2 routes **every** gameplay command and lockstep turn barrier through `0x02f77054`, plugging EutherSphere into SC2 requires **zero changes to lifted code** — just a 32-slot trampoline vtable (`0xF20F0200..0xF20F027C`) delegating 28 slots to `CLocalNetSession` (`0x014a0db8`) and overriding **4 core slots**:
+
+1. **`SendCommand` (`vtable[23]`):** Serialize `CNetMessage` via `fn_0132dba0` into the current tick's outgoing buffer.
 2. **`CommitLocalTurn` (`vtable[21]`):** Flush the outgoing buffer + `state_hash` to EutherSphere via `es_send_lockstep_turn(client, tick, state_hash, buf, len)`.
-3. **`AdvanceTurn` (`vtable[8]`):** Return `0` until `ES_EVT_LOCKSTEP_BUNDLE` for `tick` arrives; then deserialize each peer's `CNetMessage` bytes into `rxQueue` (stamping `msg->senderSlot = entry.slot`), set `activeMask`/`readyMask`/`syncMask` for all room peers, and return `1`!
+3. **`AdvanceTurn` (`vtable[8]`):** Return `0` until `ES_EVT_LOCKSTEP_BUNDLE` for `tick` arrives; then deserialize each peer's `CNetMessage` bytes via `fn_0132dc00` into `rxQueue` (stamping `msg->senderSlot = entry.slot`), set `activeMask`/`readyMask`/`syncMask` for all room peers, and return `1`!
 4. **`GetLocalPlayerSlot` (`vtable[28]`):** Return `es_local_slot` (`0` = PS4 host, `1` = PC guest, etc.) and initialize `GameInitData` with the shared `random_seed` + 2 human slots!
