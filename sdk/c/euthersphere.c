@@ -179,23 +179,32 @@ int es_poll(es_client_t *c, es_event_t *out_evt) {
     if (!c || !out_evt || !c->connected) return -1;
     memset(out_evt, 0, sizeof(*out_evt));
 
-    /* Read any available bytes */
+    /* Read any available bytes WITHOUT ever blocking (safe on PS4 OpenOrbis BSD sockets) */
     if (c->rx_len < sizeof(c->rx_buf)) {
-        ssize_t n = recv(c->fd, (char *)(c->rx_buf + c->rx_len), sizeof(c->rx_buf) - c->rx_len, 0);
-        if (n > 0) {
-            c->rx_len += (size_t)n;
-        } else if (n == 0) {
-            es_disconnect(c);
-            out_evt->type = ES_EVT_DISCONNECTED;
-            return -1;
-        } else {
-#ifndef _WIN32
-            if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
+        fd_set rfds;
+        FD_ZERO(&rfds);
+        FD_SET(c->fd, &rfds);
+        struct timeval tv = { 0, 0 };
+        int ready = select((int)c->fd + 1, &rfds, NULL, NULL, &tv);
+        if (ready > 0 && FD_ISSET(c->fd, &rfds)) {
+            /* Note: NEVER pass Linux MSG_DONTWAIT (0x40) on PS4/FreeBSD, where 0x40 is MSG_WAITALL!
+             * select() with tv={0,0} already guarantees recv(..., 0) returns immediately. */
+            ssize_t n = recv(c->fd, (char *)(c->rx_buf + c->rx_len), sizeof(c->rx_buf) - c->rx_len, 0);
+            if (n > 0) {
+                c->rx_len += (size_t)n;
+            } else if (n == 0) {
                 es_disconnect(c);
                 out_evt->type = ES_EVT_DISCONNECTED;
                 return -1;
-            }
+            } else {
+#ifndef _WIN32
+                if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
+                    es_disconnect(c);
+                    out_evt->type = ES_EVT_DISCONNECTED;
+                    return -1;
+                }
 #endif
+            }
         }
     }
 
