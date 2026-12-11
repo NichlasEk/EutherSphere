@@ -50,6 +50,7 @@ typedef struct {
     uint8_t    platform;
     uint8_t    ready;
     uint8_t    slot;
+    uint8_t    race;
     int        room_idx; /* -1 if not in a room */
     char       name[ES_MAX_NAME];
     char       game_id[ES_MAX_GAME_ID];
@@ -76,6 +77,8 @@ typedef struct {
     uint8_t         mode;
     uint8_t         max_players;
     uint8_t         in_match;
+    uint8_t         game_speed;
+    uint8_t         match_mode;
     uint16_t        tick_hz;
     uint16_t        room_code;
     char            room_name[ES_MAX_NAME];
@@ -193,7 +196,7 @@ static size_t serialize_room_summary(uint8_t *out, const es_room_t *r) {
     out[8]  = r->mode;
     out[9]  = r->max_players;
     out[10] = room_player_count(r);
-    out[11] = r->in_match;
+    out[11] = (uint8_t)((r->in_match & 1u) | ((r->game_speed & 3u) << 2) | ((r->match_mode & 3u) << 4));
     es_put_u16(out + 12, r->tick_hz);
     es_put_u16(out + 14, r->room_code);
     memcpy(out + 16,  r->room_name, ES_MAX_NAME);
@@ -217,7 +220,7 @@ static void broadcast_room_state(int ridx) {
         buf[off + 4] = p->platform;
         buf[off + 5] = (uint8_t)s;
         buf[off + 6] = p->ready;
-        buf[off + 7] = (p->peer_id == r->host_peer_id) ? 1u : 0u;
+        buf[off + 7] = (uint8_t)(((p->peer_id == r->host_peer_id) ? 1u : 0u) | ((p->race & 3u) << 2));
         memcpy(buf + off + 8, p->name, ES_MAX_NAME);
         off += 40;
     }
@@ -247,6 +250,10 @@ static void peer_leave_room(int pidx) {
         printf("[room] #%u '%s' closed (empty)\n", r->room_id, r->room_name);
         r->active = 0;
         return;
+    }
+    if (room_player_count(r) < 2 && r->in_match) {
+        r->in_match = 0;
+        r->current_tick = 0;
     }
     /* Migrate host if needed */
     if (r->host_peer_id == p->peer_id) {
@@ -517,6 +524,30 @@ static void handle_message(int pidx, uint16_t type, const uint8_t *data, uint32_
         break;
     }
 
+    case ES_MSG_SET_RACE: {
+        if (p->room_idx < 0 || len < 1) return;
+        p->race = (uint8_t)(data[0] & 3u);
+        broadcast_room_state(p->room_idx);
+        break;
+    }
+
+    case ES_MSG_UPDATE_SETTINGS: {
+        if (p->room_idx < 0 || len < 4 + ES_MAX_MAP_NAME) return;
+        es_room_t *r = &g_rooms[p->room_idx];
+        if (r->host_peer_id != p->peer_id) {
+            send_error(p, ES_ERR_NOT_HOST, "Only host can change match settings");
+            return;
+        }
+        r->game_speed = (uint8_t)(data[0] & 3u);
+        r->match_mode = (uint8_t)(data[1] & 3u);
+        memset(r->map_name, 0, sizeof(r->map_name));
+        memcpy(r->map_name, data + 4, ES_MAX_MAP_NAME - 1);
+        printf("[room] #%u settings updated: map='%s' speed=%s mode=%u\n",
+               r->room_id, r->map_name, es_speed_name(r->game_speed), r->match_mode);
+        broadcast_room_state(p->room_idx);
+        break;
+    }
+
     case ES_MSG_CHAT: {
         if (p->room_idx < 0 || len < 4 + ES_MAX_NAME + ES_MAX_CHAT_TEXT) return;
         uint8_t out[4 + ES_MAX_NAME + ES_MAX_CHAT_TEXT];
@@ -745,9 +776,9 @@ static size_t build_status_json(char *out, size_t cap) {
         es_room_t *r = &g_rooms[i];
         n += (size_t)snprintf(out + n, cap - n,
             "%s{\"id\":%u,\"code\":%u,\"name\":\"%s\",\"game\":\"%s\",\"map\":\"%s\","
-            "\"mode\":\"%s\",\"players\":%u,\"max_players\":%u,\"in_match\":%s,\"tick\":%u}",
+            "\"mode\":\"%s\",\"speed\":\"%s\",\"players\":%u,\"max_players\":%u,\"in_match\":%s,\"tick\":%u}",
             first ? "" : ",", r->room_id, r->room_code, r->room_name, r->game_id, r->map_name,
-            es_mode_name(r->mode), room_player_count(r), r->max_players,
+            es_mode_name(r->mode), es_speed_name(r->game_speed), room_player_count(r), r->max_players,
             r->in_match ? "true" : "false", r->current_tick);
         first = 0;
     }
@@ -757,8 +788,9 @@ static size_t build_status_json(char *out, size_t cap) {
         if (!g_peers[i].active) continue;
         es_peer_t *p = &g_peers[i];
         n += (size_t)snprintf(out + n, cap - n,
-            "%s{\"id\":%u,\"name\":\"%s\",\"platform\":\"%s\",\"game\":\"%s\",\"ip\":\"%s\"}",
+            "%s{\"id\":%u,\"name\":\"%s\",\"platform\":\"%s\",\"race\":\"%s\",\"ready\":%s,\"game\":\"%s\",\"ip\":\"%s\"}",
             first ? "" : ",", p->peer_id, p->name, es_platform_name(p->platform),
+            es_race_name(p->race), p->ready ? "true" : "false",
             p->game_id, p->ip_str);
         first = 0;
     }

@@ -76,7 +76,9 @@ static void parse_room_summary(const uint8_t *in, es_room_info_t *r) {
     r->mode         = in[8];
     r->max_players  = in[9];
     r->player_count = in[10];
-    r->in_match     = in[11];
+    r->in_match     = (uint8_t)(in[11] & 1u);
+    r->game_speed   = (uint8_t)((in[11] >> 2) & 3u);
+    r->match_mode   = (uint8_t)((in[11] >> 4) & 3u);
     r->tick_hz      = es_get_u16(in + 12);
     r->room_code    = es_get_u16(in + 14);
     memcpy(r->room_name, in + 16,  ES_MAX_NAME - 1);
@@ -265,7 +267,8 @@ int es_poll(es_client_t *c, es_event_t *out_evt) {
                 ps->platform = p[off + 4];
                 ps->slot     = p[off + 5];
                 ps->ready    = p[off + 6];
-                ps->is_host  = p[off + 7];
+                ps->is_host  = (uint8_t)(p[off + 7] & 1u);
+                ps->race     = (uint8_t)((p[off + 7] >> 2) & 3u);
                 memcpy(ps->name, p + off + 8, ES_MAX_NAME - 1);
                 off += 40;
             }
@@ -465,6 +468,20 @@ int es_leave_room(es_client_t *c) {
 int es_set_ready(es_client_t *c, int ready) {
     uint8_t b = ready ? 1u : 0u;
     return cli_send_msg(c, ES_MSG_SET_READY, &b, 1u);
+}
+
+int es_set_race(es_client_t *c, es_race_t race) {
+    uint8_t b = (uint8_t)(race & 3u);
+    return cli_send_msg(c, ES_MSG_SET_RACE, &b, 1u);
+}
+
+int es_update_settings(es_client_t *c, const char *map_name, es_game_speed_t speed, es_match_mode_t match_mode) {
+    uint8_t buf[4 + ES_MAX_MAP_NAME];
+    memset(buf, 0, sizeof(buf));
+    buf[0] = (uint8_t)(speed & 3u);
+    buf[1] = (uint8_t)(match_mode & 3u);
+    if (map_name) strncpy((char *)(buf + 4), map_name, ES_MAX_MAP_NAME - 1);
+    return cli_send_msg(c, ES_MSG_UPDATE_SETTINGS, buf, (uint32_t)sizeof(buf));
 }
 
 int es_send_chat(es_client_t *c, const char *text) {

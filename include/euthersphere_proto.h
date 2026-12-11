@@ -60,6 +60,8 @@ typedef enum {
     ES_MSG_START_MATCH     = 0x0018,
     ES_MSG_MATCH_STARTED   = 0x0019,
     ES_MSG_JOIN_BY_CODE    = 0x001A,
+    ES_MSG_UPDATE_SETTINGS = 0x001B,
+    ES_MSG_SET_RACE        = 0x001C,
 
     ES_MSG_LOCKSTEP_TURN   = 0x0020,
     ES_MSG_LOCKSTEP_BUNDLE = 0x0021,
@@ -154,6 +156,44 @@ static inline const char *es_mode_name(uint8_t m) {
     }
 }
 
+typedef enum {
+    ES_RACE_TERRAN  = 0,
+    ES_RACE_PROTOSS = 1,
+    ES_RACE_ZERG    = 2,
+    ES_RACE_RANDOM  = 3
+} es_race_t;
+
+typedef enum {
+    ES_SPEED_NORMAL = 0,
+    ES_SPEED_FAST   = 1,
+    ES_SPEED_FASTER = 2
+} es_game_speed_t;
+
+typedef enum {
+    ES_MATCH_COOP_MIRROR = 0,
+    ES_MATCH_1V1_MELEE   = 1,
+    ES_MATCH_2V2_MELEE   = 2
+} es_match_mode_t;
+
+static inline const char *es_race_name(uint8_t r) {
+    switch (r) {
+        case ES_RACE_TERRAN:  return "TERRAN";
+        case ES_RACE_PROTOSS: return "PROTOSS";
+        case ES_RACE_ZERG:    return "ZERG";
+        case ES_RACE_RANDOM:  return "RANDOM";
+        default:              return "TERRAN";
+    }
+}
+
+static inline const char *es_speed_name(uint8_t s) {
+    switch (s) {
+        case ES_SPEED_NORMAL: return "NORMAL";
+        case ES_SPEED_FAST:   return "FAST";
+        case ES_SPEED_FASTER: return "FASTER";
+        default:              return "NORMAL";
+    }
+}
+
 /* Public info structs (host-side representation) */
 typedef struct {
     uint32_t peer_id;
@@ -161,6 +201,7 @@ typedef struct {
     uint8_t  slot;
     uint8_t  ready;
     uint8_t  is_host;
+    uint8_t  race;
     char     name[ES_MAX_NAME];
 } es_player_slot_t;
 
@@ -173,6 +214,8 @@ typedef struct {
     uint8_t  in_match;
     uint16_t tick_hz;
     uint16_t room_code; /* 4-digit cross-play join code (1000..9999) */
+    uint8_t  game_speed;
+    uint8_t  match_mode;
     char     room_name[ES_MAX_NAME];
     char     game_id[ES_MAX_GAME_ID];
     char     map_name[ES_MAX_MAP_NAME];

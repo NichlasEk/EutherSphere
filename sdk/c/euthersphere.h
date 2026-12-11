@@ -108,6 +108,8 @@ int  es_join_room(es_client_t *c, uint32_t room_id, const uint8_t map_hash[ES_MA
 int  es_join_room_by_code(es_client_t *c, uint16_t room_code, const uint8_t map_hash[ES_MAP_HASH_LEN]);
 int  es_leave_room(es_client_t *c);
 int  es_set_ready(es_client_t *c, int ready);
+int  es_set_race(es_client_t *c, es_race_t race);
+int  es_update_settings(es_client_t *c, const char *map_name, es_game_speed_t speed, es_match_mode_t match_mode);
 int  es_send_chat(es_client_t *c, const char *text);
 int  es_start_match(es_client_t *c);
 
