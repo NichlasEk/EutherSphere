@@ -461,6 +461,14 @@ int es_join_room_by_code(es_client_t *c, uint16_t room_code, const uint8_t map_h
     return cli_send_msg(c, ES_MSG_JOIN_BY_CODE, buf, (uint32_t)sizeof(buf));
 }
 
+int es_watch_by_code(es_client_t *c, uint16_t room_code, const uint8_t map_hash[ES_MAP_HASH_LEN]) {
+    uint8_t buf[4 + ES_MAP_HASH_LEN];
+    memset(buf, 0, sizeof(buf));
+    es_put_u32(buf + 0, (uint32_t)room_code);
+    if (map_hash) memcpy(buf + 4, map_hash, ES_MAP_HASH_LEN);
+    return cli_send_msg(c, ES_MSG_WATCH_BY_CODE, buf, (uint32_t)sizeof(buf));
+}
+
 int es_leave_room(es_client_t *c) {
     return cli_send_msg(c, ES_MSG_LEAVE_ROOM, NULL, 0u);
 }

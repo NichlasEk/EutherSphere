@@ -68,7 +68,7 @@ int main(int argc, char **argv) {
     for (uint32_t i = 0; i < ES_MAP_HASH_LEN; ++i) { map_hash[i] = (uint8_t)(0xA0u + i); bad_hash[i] = 0xFFu; }
 
     assert(es_create_room(pc, "PS4 vs PC 1v1", ES_SC2_GAME_ID, "LostTemple.SC2Map",
-                          map_hash, (es_net_mode_t)(ES_MODE_LOCKSTEP | ES_CREATE_INVITE), 2, ES_SC2_TICK_HZ) == 0);
+                          map_hash, (es_net_mode_t)(ES_MODE_LOCKSTEP | ES_CREATE_INVITE | ES_CREATE_WATCHABLE), 2, ES_SC2_TICK_HZ) == 0);
     assert(wait_event(pc, ES_EVT_ROOM_STATE, &ev) == 1);
     uint32_t room_id = ev.u.room_state.room_id;
     uint16_t room_code = ev.u.room_state.room_code;
@@ -91,6 +91,13 @@ int main(int argc, char **argv) {
     assert(ev.u.room_state.player_count == 2);
     assert(wait_event(pc, ES_EVT_ROOM_STATE, &ev) == 1);
 
+    es_client_t *observer = es_client_create();
+    assert(observer && es_connect(observer, host, port, "Observer", ES_SC2_GAME_ID, ES_PLATFORM_LINUX) == 0);
+    assert(wait_event(observer, ES_EVT_CONNECTED, &ev) == 1);
+    assert(es_watch_by_code(observer, room_code, map_hash) == 0);
+    assert(wait_event(observer, ES_EVT_ROOM_STATE, &ev) && ev.u.room_state.player_count == 2);
+    assert(es_set_ready(observer, 1) == 0 && wait_event(observer, ES_EVT_ERROR, &ev));
+
     assert(es_start_match(pc) == 0);
     assert(wait_event(pc, ES_EVT_ERROR, &ev) == 1);
     assert(es_set_ready(ps4, 1) == 0);
@@ -110,6 +117,9 @@ int main(int argc, char **argv) {
     assert(wait_event(ps4, ES_EVT_MATCH_STARTED, &ev) == 1);
     assert(ev.u.match_started.random_seed == seed);
 
+    assert(wait_event(observer, ES_EVT_MATCH_STARTED, &ev) && ev.u.match_started.random_seed == seed);
+    assert(es_send_lockstep_turn(observer, 0, 0, NULL, 0) == 0);
+    assert(wait_event(observer, ES_EVT_ERROR, &ev) && ev.u.error.code == ES_ERR_BAD_PACKET);
     for (uint32_t tick = 0; tick < 20; ++tick) {
         uint8_t pc_cmd[4]  = { 0x01, (uint8_t)tick, 0x10, 0x20 };
         uint8_t ps4_cmd[4] = { 0x02, (uint8_t)tick, 0x30, 0x40 };
@@ -121,6 +131,13 @@ int main(int argc, char **argv) {
         es_event_t b_pc, b_ps4;
         assert(wait_event(pc,  ES_EVT_LOCKSTEP_BUNDLE, &b_pc) == 1);
         assert(wait_event(ps4, ES_EVT_LOCKSTEP_BUNDLE, &b_ps4) == 1);
+        if (tick < 10) {
+            assert(wait_event(observer, ES_EVT_LOCKSTEP_BUNDLE, &ev) && ev.u.bundle.tick == tick);
+            assert(ev.u.bundle.player_count == 2);
+            assert(!memcmp(ev.u.bundle.entries[0].cmd, pc_cmd, 4));
+            assert(!memcmp(ev.u.bundle.entries[1].cmd, ps4_cmd, 4));
+            if (tick == 9) es_client_destroy(observer);
+        }
         assert(b_pc.u.bundle.tick == tick && b_ps4.u.bundle.tick == tick);
         assert(b_pc.u.bundle.player_count == 2 && b_ps4.u.bundle.player_count == 2);
         assert((b_pc.u.bundle.flags & ES_BUNDLE_FLAG_DESYNC) == 0);

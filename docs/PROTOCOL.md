@@ -107,3 +107,7 @@ omitted from LIST_ROOMS, require JOIN_BY_CODE and show code 0 on the dashboard.
 A four-digit code is a room selector. Use trusted playtest groups.
 Lockstep participants must share the HELLO game ID and all be ready before
 the host starts the match. A match in progress cannot be restarted by START_MATCH.
+
+### Read-only spectators
+
+WELCOME capability bit 0x02 enables WATCH_BY_CODE (0x001D), with the same payload as JOIN_BY_CODE. The host opts in with both CREATE_INVITE and CREATE_WATCHABLE (0x40) on a lockstep room. The observer must connect before match start with a matching game ID and room code. It stays outside the player slots and receives ROOM_STATE, MATCH_STARTED and the ordered LOCKSTEP_BUNDLE stream. Only ping and leave are accepted while watching. Disconnecting or falling behind never adds a turn dependency. The server closes a stalled stream. An observer must stop on error or disconnect. No mid-match replay is provided.

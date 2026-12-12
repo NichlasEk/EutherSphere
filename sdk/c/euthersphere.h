@@ -106,6 +106,8 @@ int  es_create_room(es_client_t *c, const char *room_name, const char *game_id,
                     es_net_mode_t mode, uint8_t max_players, uint16_t tick_hz);
 int  es_join_room(es_client_t *c, uint32_t room_id, const uint8_t map_hash[ES_MAP_HASH_LEN]);
 int  es_join_room_by_code(es_client_t *c, uint16_t room_code, const uint8_t map_hash[ES_MAP_HASH_LEN]);
+
+int  es_watch_by_code(es_client_t *c, uint16_t room_code, const uint8_t map_hash[ES_MAP_HASH_LEN]);
 int  es_leave_room(es_client_t *c);
 int  es_set_ready(es_client_t *c, int ready);
 int  es_set_race(es_client_t *c, es_race_t race);

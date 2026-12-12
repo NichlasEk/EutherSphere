@@ -51,6 +51,7 @@ typedef struct {
     uint8_t    ready;
     uint8_t    slot;
     uint8_t    race;
+    uint32_t   watching; /* Room ID only. No player slot, votes or turns. */
     int        room_idx; /* -1 if not in a room */
     char       name[ES_MAX_NAME];
     char       game_id[ES_MAX_GAME_ID];
@@ -78,6 +79,7 @@ typedef struct {
     uint8_t         max_players;
     uint8_t         in_match;
     uint8_t         invite;
+    uint8_t         watchable;
     uint8_t         game_speed;
     uint8_t         match_mode;
     uint16_t        tick_hz;
@@ -211,6 +213,15 @@ static size_t serialize_room_summary(uint8_t *out, const es_room_t *r) {
     return 176;
 }
 
+static void notify_watchers(const es_room_t *room, uint16_t type, const uint8_t *data, uint32_t len) {
+    if (!room->watchable) return;
+    for (unsigned i = 0; i < ES_MAX_PEERS; ++i) {
+        es_peer_t *peer = &g_peers[i];
+        if (peer->active && peer->watching == room->room_id)
+            send_msg(peer, type, data, len);
+    }
+}
+
 static void broadcast_room_state(int ridx) {
     if (ridx < 0 || ridx >= (int)ES_MAX_ROOMS || !g_rooms[ridx].active) return;
     es_room_t *r = &g_rooms[ridx];
@@ -229,6 +240,7 @@ static void broadcast_room_state(int ridx) {
         memcpy(buf + off + 8, p->name, ES_MAX_NAME);
         off += 40;
     }
+    notify_watchers(r, ES_MSG_ROOM_STATE, buf, (uint32_t)off);
     for (uint32_t s = 0; s < ES_MAX_ROOM_PLAYERS; ++s) {
         int pidx = r->peer_idx[s];
         if (pidx >= 0 && g_peers[pidx].active) {
@@ -251,6 +263,15 @@ static void peer_leave_room(int pidx) {
     p->room_idx = -1;
     p->ready = 0;
 
+    if (room_player_count(r) == 0 || r->in_match || p->peer_id == r->host_peer_id) {
+        for (unsigned i = 0; i < ES_MAX_PEERS; ++i) {
+            es_peer_t *w = &g_peers[i];
+            if (w->active && w->watching == r->room_id) {
+                send_error(w, ES_ERR_ROOM_NOT_FOUND, "Player left the room");
+                w->watching = 0;
+            }
+        }
+    }
     if (room_player_count(r) == 0) {
         printf("[room] #%u '%s' closed (empty)\n", r->room_id, r->room_name);
         r->active = 0;
@@ -346,6 +367,7 @@ static void try_flush_lockstep(int ridx) {
         }
     }
 
+    notify_watchers(r, ES_MSG_LOCKSTEP_BUNDLE, bundle, (uint32_t)off);
     if (flags & ES_BUNDLE_FLAG_DESYNC) {
         g_stat_desyncs++;
         uint8_t dbuf[16];
@@ -371,6 +393,11 @@ static void try_flush_lockstep(int ridx) {
 static void handle_message(int pidx, uint16_t type, const uint8_t *data, uint32_t len) {
     es_peer_t *p = &g_peers[pidx];
 
+    if (p->watching && type != ES_MSG_PING) {
+        if (type == ES_MSG_LEAVE_ROOM) p->watching = 0;
+        else send_error(p, ES_ERR_BAD_PACKET, "Spectators are read-only");
+        return;
+    }
     switch (type) {
     case ES_MSG_HELLO: {
         if (len < 4 + ES_MAX_NAME + ES_MAX_GAME_ID) {
@@ -391,7 +418,7 @@ static void handle_message(int pidx, uint16_t type, const uint8_t *data, uint32_
         es_put_u16(w + 4, 20u);
         es_put_u16(w + 6, (uint16_t)ES_MAX_ROOMS);
         es_put_u16(w + 8, g_udp_port);
-        es_put_u16(w + 10, ES_CAP_INVITE);
+        es_put_u16(w + 10, ES_CAP_INVITE | ES_CAP_WATCH);
         send_msg(p, ES_MSG_WELCOME, w, 12u);
         break;
     }
@@ -437,7 +464,8 @@ static void handle_message(int pidx, uint16_t type, const uint8_t *data, uint32_
         r->room_code = alloc_room_code(r->room_id);
         r->host_peer_id = p->peer_id;
         r->invite = (data[0] & ES_CREATE_INVITE) != 0;
-        r->mode = data[0] & ~ES_CREATE_INVITE;
+        r->mode = data[0] & ~(ES_CREATE_INVITE | ES_CREATE_WATCHABLE);
+        r->watchable = r->invite && (data[0] & ES_CREATE_WATCHABLE) && r->mode == ES_MODE_LOCKSTEP;
         if (!r->mode) r->mode = ES_MODE_LOCKSTEP;
         r->max_players = data[1];
         if (r->max_players < 2) r->max_players = 2;
@@ -463,6 +491,7 @@ static void handle_message(int pidx, uint16_t type, const uint8_t *data, uint32_
     }
 
     case ES_MSG_JOIN_ROOM:
+    case ES_MSG_WATCH_BY_CODE:
     case ES_MSG_JOIN_BY_CODE: {
         if (len < 4 + ES_MAP_HASH_LEN) {
             send_error(p, ES_ERR_BAD_PACKET, "JOIN_ROOM too short");
@@ -474,7 +503,8 @@ static void handle_message(int pidx, uint16_t type, const uint8_t *data, uint32_
         for (uint32_t i = 0; i < ES_MAX_ROOMS; ++i) {
             if (!g_rooms[i].active) continue;
             if ((type == ES_MSG_JOIN_ROOM && !g_rooms[i].invite && g_rooms[i].room_id == key) ||
-                (type == ES_MSG_JOIN_BY_CODE && g_rooms[i].room_code == key)) {
+                ((type == ES_MSG_JOIN_BY_CODE || (type == ES_MSG_WATCH_BY_CODE && g_rooms[i].watchable)) &&
+                 g_rooms[i].room_code == key)) {
                 ridx = (int)i;
                 break;
             }
@@ -500,6 +530,16 @@ static void handle_message(int pidx, uint16_t type, const uint8_t *data, uint32_
         }
         if (host_has_hash && cli_has_hash && memcmp(r->map_hash, mhash, ES_MAP_HASH_LEN) != 0) {
             send_error(p, ES_ERR_MAP_HASH_MISMATCH, "Map SHA-256 hash mismatch");
+            return;
+        }
+
+        if (type == ES_MSG_WATCH_BY_CODE) {
+            if (p->room_idx >= 0) {
+                send_error(p, ES_ERR_BAD_PACKET, "Leave the current room first");
+                return;
+            }
+            p->watching = r->room_id;
+            broadcast_room_state(ridx);
             return;
         }
 
@@ -622,6 +662,7 @@ static void handle_message(int pidx, uint16_t type, const uint8_t *data, uint32_
                 send_msg(&g_peers[tp], ES_MSG_MATCH_STARTED, m, 12u);
             }
         }
+        notify_watchers(r, ES_MSG_MATCH_STARTED, m, 12u);
         broadcast_room_state(p->room_idx);
         break;
     }
