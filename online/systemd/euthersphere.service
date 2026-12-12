@@ -1,0 +1,35 @@
+[Unit]
+Description=EutherSphere loopback game relay
+After=network.target
+
+[Service]
+DynamicUser=yes
+WorkingDirectory=/opt/euthersphere
+Environment=ES_LOOPBACK_ONLY=1
+ExecStart=/opt/euthersphere/euthersphere-server --tcp-port 35400 --udp-port 35401 --discover-port 35402 --http-port 35403
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+InaccessiblePaths=-/srv -/etc/caddy -/var/www
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_INET AF_UNIX
+IPAddressDeny=any
+IPAddressAllow=localhost
+MemoryMax=192M
+CPUQuota=100%
+TasksMax=16
+LimitNOFILE=256
+LimitCORE=0
+StandardOutput=null
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target
