@@ -173,8 +173,23 @@ int main(int argc, char **argv) {
     assert(memcmp(ev.u.vlan.data, lan_pkt, strlen(lan_pkt)) == 0);
     printf("       OK: PS4 received VLAN broadcast on channel %u from PC\n", ev.u.vlan.channel);
 
+    printf("[test] 8. Rematch listings require the same session-specific game ID...\n");
+    assert(es_create_room(pc, "Next", "rematch-42", "Map", NULL,
+                          (es_net_mode_t)(ES_MODE_LOCKSTEP | ES_CREATE_INVITE | ES_CREATE_REMATCH), 2, 16) == 0);
+    assert(wait_event(pc, ES_EVT_ROOM_STATE, &ev) == 1);
+    uint32_t next = ev.u.room_state.room_id;
+    assert(es_list_rooms(ps4) == 0 && wait_event(ps4, ES_EVT_ROOM_LIST, &ev));
+    for (unsigned i = 0; i < ev.u.room_list.count; ++i) assert(ev.u.room_list.rooms[i].room_id != next);
+    assert(es_connect(ps4, host, port, "Guest", "rematch-42", ES_PLATFORM_PS4) == 0);
+    assert(wait_event(ps4, ES_EVT_CONNECTED, &ev) && (ev.u.connected.capabilities & ES_CAP_REMATCH));
+    assert(es_list_rooms(ps4) == 0 && wait_event(ps4, ES_EVT_ROOM_LIST, &ev));
+    uint16_t code = 0;
+    for (unsigned i = 0; i < ev.u.room_list.count; ++i)
+        if (ev.u.room_list.rooms[i].room_id == next) code = ev.u.room_list.rooms[i].room_code;
+    assert(code && es_join_room_by_code(ps4, code, NULL) == 0);
+    assert(wait_event(ps4, ES_EVT_ROOM_STATE, &ev) && ev.u.room_state.player_count == 2);
     es_client_destroy(pc);
     es_client_destroy(ps4);
-    printf("\n=== ALL 7 EUTHERSPHERE PC <-> PS4 TESTS PASSED! ===\n");
+    printf("\n=== ALL 8 EUTHERSPHERE PC <-> PS4 TESTS PASSED! ===\n");
     return 0;
 }

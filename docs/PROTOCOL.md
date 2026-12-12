@@ -113,3 +113,7 @@ the host starts the match. A match in progress cannot be restarted by START_MATC
 WELCOME capability bit 0x02 enables WATCH_BY_CODE (0x001D), with the same payload as JOIN_BY_CODE. The host opts in with both CREATE_INVITE and CREATE_WATCHABLE (0x40) on a lockstep room. The observer must connect before match start with a matching game ID and room code. It stays outside the player slots and receives ROOM_STATE, MATCH_STARTED and the ordered LOCKSTEP_BUNDLE stream. Only ping and leave are accepted while watching. Disconnecting or falling behind never adds a turn dependency. The server closes a stalled stream. An observer must stop on error or disconnect. No mid-match replay is provided.
 
 ROOM_STATE summary byte 11 uses bit 6 to indicate that at least one spectator is present. The relay refreshes this flag on join, leave and disconnect. The player count excludes observers.
+
+### Rematch discovery
+
+WELCOME bit 0x04 enables CREATE_REMATCH (0x20). On an invite-only lockstep room, this lets clients with the same nonempty session-specific game ID discover the new code via LIST_ROOMS. Regular invitations remain unlisted. Clients still join by code and both players must confirm Ready. The filter prevents accidental pairing and provides no authentication.

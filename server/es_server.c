@@ -80,6 +80,7 @@ typedef struct {
     uint8_t         in_match;
     uint8_t         invite;
     uint8_t         watchable;
+    uint8_t         rematch;
     uint8_t         game_speed;
     uint8_t         match_mode;
     uint16_t        tick_hz;
@@ -431,7 +432,7 @@ static void handle_message(int pidx, uint16_t type, const uint8_t *data, uint32_
         es_put_u16(w + 4, 20u);
         es_put_u16(w + 6, (uint16_t)ES_MAX_ROOMS);
         es_put_u16(w + 8, g_udp_port);
-        es_put_u16(w + 10, ES_CAP_INVITE | ES_CAP_WATCH);
+        es_put_u16(w + 10, ES_CAP_INVITE | ES_CAP_WATCH | ES_CAP_REMATCH);
         send_msg(p, ES_MSG_WELCOME, w, 12u);
         break;
     }
@@ -446,7 +447,9 @@ static void handle_message(int pidx, uint16_t type, const uint8_t *data, uint32_
         uint16_t cnt = 0;
         size_t off = 4;
         for (uint32_t i = 0; i < ES_MAX_ROOMS; ++i) {
-            if (!g_rooms[i].active || g_rooms[i].invite) continue;
+            if (!g_rooms[i].active) continue;
+            if (g_rooms[i].invite && !(g_rooms[i].rematch && p->game_id[0] &&
+                                      !strcmp(g_rooms[i].game_id, p->game_id))) continue;
             off += serialize_room_summary(buf + off, &g_rooms[i]);
             cnt++;
         }
@@ -477,7 +480,8 @@ static void handle_message(int pidx, uint16_t type, const uint8_t *data, uint32_
         r->room_code = alloc_room_code(r->room_id);
         r->host_peer_id = p->peer_id;
         r->invite = (data[0] & ES_CREATE_INVITE) != 0;
-        r->mode = data[0] & ~(ES_CREATE_INVITE | ES_CREATE_WATCHABLE);
+        r->mode = data[0] & ~(ES_CREATE_INVITE | ES_CREATE_WATCHABLE | ES_CREATE_REMATCH);
+        r->rematch = r->invite && (data[0] & ES_CREATE_REMATCH) && r->mode == ES_MODE_LOCKSTEP;
         r->watchable = r->invite && (data[0] & ES_CREATE_WATCHABLE) && r->mode == ES_MODE_LOCKSTEP;
         if (!r->mode) r->mode = ES_MODE_LOCKSTEP;
         r->max_players = data[1];
