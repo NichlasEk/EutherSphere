@@ -8,6 +8,9 @@
 extern "C" {
 #endif
 
+/* WELCOME +10 advertises support for the high bit of CREATE_ROOM mode. */
+#define ES_CAP_INVITE 1u
+#define ES_CREATE_INVITE 0x80u
 #define ES_MAGIC                0x53455545u /* "EUES" */
 #define ES_PROTO_VERSION        1u
 #define ES_DEFAULT_TCP_PORT     24800u

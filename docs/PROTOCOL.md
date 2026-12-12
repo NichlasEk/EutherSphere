@@ -97,3 +97,13 @@ Returns live server telemetry as JSON:
   "peers": [ ... ]
 }
 ```
+
+### Invite rooms
+
+Bit 0 of the little-endian WELCOME capability word at offset 10 signals support.
+Set bit 7 of the CREATE_ROOM mode byte to create an unlisted room. Clients
+must wait for this capability before requesting an invite. Invite rooms are
+omitted from LIST_ROOMS, require JOIN_BY_CODE and show code 0 on the dashboard.
+A four-digit code is a room selector. Use trusted playtest groups.
+Lockstep participants must share the HELLO game ID and all be ready before
+the host starts the match. A match in progress cannot be restarted by START_MATCH.

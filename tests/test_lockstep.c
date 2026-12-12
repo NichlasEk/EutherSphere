@@ -68,7 +68,7 @@ int main(int argc, char **argv) {
     for (uint32_t i = 0; i < ES_MAP_HASH_LEN; ++i) { map_hash[i] = (uint8_t)(0xA0u + i); bad_hash[i] = 0xFFu; }
 
     assert(es_create_room(pc, "PS4 vs PC 1v1", ES_SC2_GAME_ID, "LostTemple.SC2Map",
-                          map_hash, ES_MODE_LOCKSTEP, 2, ES_SC2_TICK_HZ) == 0);
+                          map_hash, (es_net_mode_t)(ES_MODE_LOCKSTEP | ES_CREATE_INVITE), 2, ES_SC2_TICK_HZ) == 0);
     assert(wait_event(pc, ES_EVT_ROOM_STATE, &ev) == 1);
     uint32_t room_id = ev.u.room_state.room_id;
     uint16_t room_code = ev.u.room_state.room_code;
@@ -76,6 +76,10 @@ int main(int argc, char **argv) {
     printf("       OK: room #%u [CODE %u] '%s' created\n", room_id, room_code, ev.u.room_state.room_name);
 
     printf("[test] 3. Verifying map SHA-256 mismatch rejection...\n");
+    assert(es_list_rooms(ps4) == 0);
+    assert(wait_event(ps4, ES_EVT_ROOM_LIST, &ev) == 1 && ev.u.room_list.count == 0);
+    assert(es_join_room(ps4, room_id, map_hash) == 0);
+    assert(wait_event(ps4, ES_EVT_ERROR, &ev) == 1 && ev.u.error.code == ES_ERR_ROOM_NOT_FOUND);
     assert(es_join_room_by_code(ps4, room_code, bad_hash) == 0);
     assert(wait_event(ps4, ES_EVT_ERROR, &ev) == 1);
     assert(ev.u.error.code == ES_ERR_MAP_HASH_MISMATCH);
@@ -87,6 +91,8 @@ int main(int argc, char **argv) {
     assert(ev.u.room_state.player_count == 2);
     assert(wait_event(pc, ES_EVT_ROOM_STATE, &ev) == 1);
 
+    assert(es_start_match(pc) == 0);
+    assert(wait_event(pc, ES_EVT_ERROR, &ev) == 1);
     assert(es_set_ready(ps4, 1) == 0);
     assert(wait_event(pc, ES_EVT_ROOM_STATE, &ev) == 1);
     assert(wait_event(ps4, ES_EVT_ROOM_STATE, &ev) == 1);

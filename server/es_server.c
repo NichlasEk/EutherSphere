@@ -77,6 +77,7 @@ typedef struct {
     uint8_t         mode;
     uint8_t         max_players;
     uint8_t         in_match;
+    uint8_t         invite;
     uint8_t         game_speed;
     uint8_t         match_mode;
     uint16_t        tick_hz;
@@ -145,7 +146,7 @@ static int send_all(es_sock_t fd, const uint8_t *buf, size_t len) {
         if (n < 0) {
 #ifndef _WIN32
             if (errno == EINTR) continue;
-            if (errno == EAGAIN || errno == EWOULDBLOCK) continue;
+            /* A stalled peer must not spin the relay loop. */
 #endif
             return -1;
         }
@@ -159,11 +160,15 @@ static int send_msg(es_peer_t *p, uint16_t type, const uint8_t *payload, uint32_
     if (!p || !p->active || p->fd == ES_INVALID_SOCK) return -1;
     uint8_t hdr[ES_HEADER_SIZE];
     es_write_header(hdr, type, len);
-    if (send_all(p->fd, hdr, ES_HEADER_SIZE) != 0) return -1;
-    if (len > 0 && payload) {
-        if (send_all(p->fd, payload, len) != 0) return -1;
-    }
-    return 0;
+    if (!send_all(p->fd, hdr, ES_HEADER_SIZE) &&
+        (!len || (payload && !send_all(p->fd, payload, len)))) return 0;
+    /* A partial message leaves this stream unusable. Let the read loop clean up. */
+#ifdef _WIN32
+    shutdown(p->fd, SD_BOTH);
+#else
+    shutdown(p->fd, SHUT_RDWR);
+#endif
+    return -1;
 }
 
 static void send_error(es_peer_t *p, uint32_t code, const char *msg) {
@@ -386,7 +391,7 @@ static void handle_message(int pidx, uint16_t type, const uint8_t *data, uint32_
         es_put_u16(w + 4, 20u);
         es_put_u16(w + 6, (uint16_t)ES_MAX_ROOMS);
         es_put_u16(w + 8, g_udp_port);
-        es_put_u16(w + 10, 0u);
+        es_put_u16(w + 10, ES_CAP_INVITE);
         send_msg(p, ES_MSG_WELCOME, w, 12u);
         break;
     }
@@ -401,7 +406,7 @@ static void handle_message(int pidx, uint16_t type, const uint8_t *data, uint32_
         uint16_t cnt = 0;
         size_t off = 4;
         for (uint32_t i = 0; i < ES_MAX_ROOMS; ++i) {
-            if (!g_rooms[i].active) continue;
+            if (!g_rooms[i].active || g_rooms[i].invite) continue;
             off += serialize_room_summary(buf + off, &g_rooms[i]);
             cnt++;
         }
@@ -431,7 +436,9 @@ static void handle_message(int pidx, uint16_t type, const uint8_t *data, uint32_
         r->room_id = g_next_room_id++;
         r->room_code = alloc_room_code(r->room_id);
         r->host_peer_id = p->peer_id;
-        r->mode = data[0] ? data[0] : (uint8_t)ES_MODE_LOCKSTEP;
+        r->invite = (data[0] & ES_CREATE_INVITE) != 0;
+        r->mode = data[0] & ~ES_CREATE_INVITE;
+        if (!r->mode) r->mode = ES_MODE_LOCKSTEP;
         r->max_players = data[1];
         if (r->max_players < 2) r->max_players = 2;
         if (r->max_players > ES_MAX_ROOM_PLAYERS) r->max_players = ES_MAX_ROOM_PLAYERS;
@@ -466,8 +473,8 @@ static void handle_message(int pidx, uint16_t type, const uint8_t *data, uint32_
         int ridx = -1;
         for (uint32_t i = 0; i < ES_MAX_ROOMS; ++i) {
             if (!g_rooms[i].active) continue;
-            if ((type == ES_MSG_JOIN_ROOM && g_rooms[i].room_id == key) ||
-                (type == ES_MSG_JOIN_BY_CODE && g_rooms[i].room_code == (uint16_t)key)) {
+            if ((type == ES_MSG_JOIN_ROOM && !g_rooms[i].invite && g_rooms[i].room_id == key) ||
+                (type == ES_MSG_JOIN_BY_CODE && g_rooms[i].room_code == key)) {
                 ridx = (int)i;
                 break;
             }
@@ -479,6 +486,10 @@ static void handle_message(int pidx, uint16_t type, const uint8_t *data, uint32_
         es_room_t *r = &g_rooms[ridx];
         if (r->in_match) {
             send_error(p, ES_ERR_ALREADY_STARTED, "Match already started");
+            return;
+        }
+        if (r->mode == ES_MODE_LOCKSTEP && strcmp(p->game_id, r->game_id)) {
+            send_error(p, ES_ERR_MAP_HASH_MISMATCH, "Game version or map does not match");
             return;
         }
         /* Check map hash if both host and client provided a non-zero hash */
@@ -519,6 +530,7 @@ static void handle_message(int pidx, uint16_t type, const uint8_t *data, uint32_
 
     case ES_MSG_SET_READY: {
         if (p->room_idx < 0 || len < 1) return;
+        if (g_rooms[p->room_idx].in_match) return;
         p->ready = data[0] ? 1u : 0u;
         broadcast_room_state(p->room_idx);
         break;
@@ -526,6 +538,7 @@ static void handle_message(int pidx, uint16_t type, const uint8_t *data, uint32_
 
     case ES_MSG_SET_RACE: {
         if (p->room_idx < 0 || len < 1) return;
+        if (g_rooms[p->room_idx].in_match) return;
         p->race = (uint8_t)(data[0] & 3u);
         broadcast_room_state(p->room_idx);
         break;
@@ -538,6 +551,7 @@ static void handle_message(int pidx, uint16_t type, const uint8_t *data, uint32_
             send_error(p, ES_ERR_NOT_HOST, "Only host can change match settings");
             return;
         }
+        if (r->in_match) return;
         r->game_speed = (uint8_t)(data[0] & 3u);
         r->match_mode = (uint8_t)(data[1] & 3u);
         memset(r->map_name, 0, sizeof(r->map_name));
@@ -571,6 +585,23 @@ static void handle_message(int pidx, uint16_t type, const uint8_t *data, uint32_
         if (r->host_peer_id != p->peer_id) {
             send_error(p, ES_ERR_NOT_HOST, "Only host can start match");
             return;
+        }
+        if (r->in_match) {
+            send_error(p, ES_ERR_ALREADY_STARTED, "Already started");
+            return;
+        }
+        if (r->mode == ES_MODE_LOCKSTEP) {
+            if (room_player_count(r) < 2) {
+                send_error(p, ES_ERR_BAD_PACKET, "Waiting for players");
+                return;
+            }
+            for (unsigned s = 0; s < ES_MAX_ROOM_PLAYERS; ++s) {
+                int idx = r->peer_idx[s];
+                if (idx >= 0 && !g_peers[idx].ready) {
+                    send_error(p, ES_ERR_BAD_PACKET, "Players not ready");
+                    return;
+                }
+            }
         }
         r->in_match = 1;
         r->current_tick = 0;
@@ -777,7 +808,7 @@ static size_t build_status_json(char *out, size_t cap) {
         n += (size_t)snprintf(out + n, cap - n,
             "%s{\"id\":%u,\"code\":%u,\"name\":\"%s\",\"game\":\"%s\",\"map\":\"%s\","
             "\"mode\":\"%s\",\"speed\":\"%s\",\"players\":%u,\"max_players\":%u,\"in_match\":%s,\"tick\":%u}",
-            first ? "" : ",", r->room_id, r->room_code, r->room_name, r->game_id, r->map_name,
+            first ? "" : ",", r->room_id, r->invite ? 0u : r->room_code, r->room_name, r->game_id, r->map_name,
             es_mode_name(r->mode), es_speed_name(r->game_speed), room_player_count(r), r->max_players,
             r->in_match ? "true" : "false", r->current_tick);
         first = 0;
@@ -935,7 +966,7 @@ static es_sock_t create_listener(int type, uint16_t port) {
     struct sockaddr_in addr;
     memset(&addr, 0, sizeof(addr));
     addr.sin_family = AF_INET;
-    addr.sin_addr.s_addr = htonl(INADDR_ANY);
+    addr.sin_addr.s_addr = htonl(getenv("ES_LOOPBACK_ONLY") ? INADDR_LOOPBACK : INADDR_ANY);
     addr.sin_port = htons(port);
     if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
         es_close_sock(fd);
