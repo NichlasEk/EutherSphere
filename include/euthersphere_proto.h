@@ -218,6 +218,7 @@ typedef struct {
     uint8_t  max_players;
     uint8_t  player_count;
     uint8_t  in_match;
+    uint8_t  has_spectator;
     uint16_t tick_hz;
     uint16_t room_code; /* 4-digit cross-play join code (1000..9999) */
     uint8_t  game_speed;

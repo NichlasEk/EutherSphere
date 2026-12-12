@@ -58,6 +58,7 @@ int main(int argc, char **argv) {
     es_event_t ev;
     assert(wait_event(pc,  ES_EVT_CONNECTED, &ev) == 1);
     uint32_t pc_id = ev.u.connected.peer_id;
+    assert(ev.u.connected.capabilities & ES_CAP_WATCH);
     assert(wait_event(ps4, ES_EVT_CONNECTED, &ev) == 1);
     uint32_t ps4_id = ev.u.connected.peer_id;
     printf("       OK: PC=peer#%u, PS4=peer#%u\n", pc_id, ps4_id);
@@ -95,7 +96,7 @@ int main(int argc, char **argv) {
     assert(observer && es_connect(observer, host, port, "Observer", ES_SC2_GAME_ID, ES_PLATFORM_LINUX) == 0);
     assert(wait_event(observer, ES_EVT_CONNECTED, &ev) == 1);
     assert(es_watch_by_code(observer, room_code, map_hash) == 0);
-    assert(wait_event(observer, ES_EVT_ROOM_STATE, &ev) && ev.u.room_state.player_count == 2);
+    assert(wait_event(observer, ES_EVT_ROOM_STATE, &ev) && ev.u.room_state.player_count == 2 && ev.u.room_state.has_spectator);
     assert(es_set_ready(observer, 1) == 0 && wait_event(observer, ES_EVT_ERROR, &ev));
 
     assert(es_start_match(pc) == 0);

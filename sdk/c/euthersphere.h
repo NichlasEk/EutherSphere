@@ -36,6 +36,7 @@ typedef struct {
             uint32_t peer_id;
             uint16_t server_tick_hz;
             uint16_t udp_port;
+            uint16_t capabilities;
         } connected;
         struct {
             uint32_t code;

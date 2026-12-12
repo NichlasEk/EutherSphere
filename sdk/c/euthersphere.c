@@ -76,6 +76,7 @@ static void parse_room_summary(const uint8_t *in, es_room_info_t *r) {
     r->mode         = in[8];
     r->max_players  = in[9];
     r->player_count = in[10];
+    r->has_spectator = (in[11] & 0x40u) != 0;
     r->in_match     = (uint8_t)(in[11] & 1u);
     r->game_speed   = (uint8_t)((in[11] >> 2) & 3u);
     r->match_mode   = (uint8_t)((in[11] >> 4) & 3u);
@@ -232,6 +233,7 @@ int es_poll(es_client_t *c, es_event_t *out_evt) {
             out_evt->u.connected.peer_id = c->peer_id;
             out_evt->u.connected.server_tick_hz = es_get_u16(p + 4);
             out_evt->u.connected.udp_port = c->udp_port;
+            out_evt->u.connected.capabilities = es_get_u16(p + 10);
         }
         break;
 

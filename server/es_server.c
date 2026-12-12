@@ -204,6 +204,10 @@ static size_t serialize_room_summary(uint8_t *out, const es_room_t *r) {
     out[9]  = r->max_players;
     out[10] = room_player_count(r);
     out[11] = (uint8_t)((r->in_match & 1u) | ((r->game_speed & 3u) << 2) | ((r->match_mode & 3u) << 4));
+    if (r->watchable) {
+        for (unsigned i = 0; i < ES_MAX_PEERS; ++i)
+            if (g_peers[i].active && g_peers[i].watching == r->room_id) out[11] |= 0x40u;
+    }
     es_put_u16(out + 12, r->tick_hz);
     es_put_u16(out + 14, r->room_code);
     memcpy(out + 16,  r->room_name, ES_MAX_NAME);
@@ -247,6 +251,14 @@ static void broadcast_room_state(int ridx) {
             send_msg(&g_peers[pidx], ES_MSG_ROOM_STATE, buf, (uint32_t)off);
         }
     }
+}
+
+static void stop_watching(es_peer_t *p) {
+    uint32_t room = p->watching;
+    p->watching = 0;
+    if (!room) return;
+    for (unsigned i = 0; i < ES_MAX_ROOMS; ++i)
+        if (g_rooms[i].active && g_rooms[i].room_id == room) broadcast_room_state(i);
 }
 
 static void peer_leave_room(int pidx) {
@@ -298,6 +310,7 @@ static void peer_disconnect(int pidx) {
     if (!p->active) return;
     printf("[peer] #%u '%s' [%s] disconnected (%s)\n",
            p->peer_id, p->name[0] ? p->name : "?", es_platform_name(p->platform), p->ip_str);
+    stop_watching(p);
     peer_leave_room(pidx);
     if (p->fd != ES_INVALID_SOCK) {
         es_close_sock(p->fd);
@@ -394,7 +407,7 @@ static void handle_message(int pidx, uint16_t type, const uint8_t *data, uint32_
     es_peer_t *p = &g_peers[pidx];
 
     if (p->watching && type != ES_MSG_PING) {
-        if (type == ES_MSG_LEAVE_ROOM) p->watching = 0;
+        if (type == ES_MSG_LEAVE_ROOM) stop_watching(p);
         else send_error(p, ES_ERR_BAD_PACKET, "Spectators are read-only");
         return;
     }
