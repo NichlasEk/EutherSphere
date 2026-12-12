@@ -92,7 +92,7 @@ typedef struct {
 
     int             peer_idx[ES_MAX_ROOM_PLAYERS]; /* -1 = empty */
     uint32_t        current_tick;
-    es_turn_slot_t  turns[ES_MAX_ROOM_PLAYERS];
+    es_turn_slot_t  turns[ES_TURN_WINDOW][ES_MAX_ROOM_PLAYERS];
     uint64_t        bundles_sent;
 } es_room_t;
 
@@ -270,7 +270,8 @@ static void peer_leave_room(int pidx) {
     for (uint32_t s = 0; s < ES_MAX_ROOM_PLAYERS; ++s) {
         if (r->peer_idx[s] == pidx) {
             r->peer_idx[s] = -1;
-            r->turns[s].submitted = 0;
+            for (unsigned i = 0; i < ES_TURN_WINDOW; ++i)
+                r->turns[i][s].submitted = 0;
         }
     }
     p->room_idx = -1;
@@ -324,11 +325,12 @@ static void try_flush_lockstep(int ridx) {
     es_room_t *r = &g_rooms[ridx];
     if (!r->active || !r->in_match || r->mode != ES_MODE_LOCKSTEP) return;
 
+    es_turn_slot_t *turns = r->turns[r->current_tick % ES_TURN_WINDOW];
     uint16_t active_players = 0;
     for (uint32_t s = 0; s < ES_MAX_ROOM_PLAYERS; ++s) {
         if (r->peer_idx[s] >= 0) {
             active_players++;
-            if (!r->turns[s].submitted) return; /* still waiting on this player */
+            if (!turns[s].submitted) return; /* still waiting on this player */
         }
     }
     if (active_players == 0) return;
@@ -341,14 +343,14 @@ static void try_flush_lockstep(int ridx) {
 
     for (uint32_t s = 0; s < ES_MAX_ROOM_PLAYERS; ++s) {
         if (r->peer_idx[s] < 0) continue;
-        uint32_t h = r->turns[s].state_hash;
+        uint32_t h = turns[s].state_hash;
         if (h != 0) {
             if (!has_ref) {
                 ref_hash = h;
                 has_ref = 1;
             } else if (h != ref_hash) {
                 flags |= ES_BUNDLE_FLAG_DESYNC;
-                bad_peer = r->turns[s].peer_id;
+                bad_peer = turns[s].peer_id;
                 bad_hash = h;
             }
         }
@@ -362,16 +364,16 @@ static void try_flush_lockstep(int ridx) {
 
     for (uint32_t s = 0; s < ES_MAX_ROOM_PLAYERS; ++s) {
         if (r->peer_idx[s] < 0) continue;
-        uint16_t clen = r->turns[s].cmd_len;
+        uint16_t clen = turns[s].cmd_len;
         if (off + 12 + clen > sizeof(bundle)) break;
         bundle[off + 0] = (uint8_t)s;
         bundle[off + 1] = 0u;
         es_put_u16(bundle + off + 2, clen);
-        es_put_u32(bundle + off + 4, r->turns[s].peer_id);
-        es_put_u32(bundle + off + 8, r->turns[s].state_hash);
-        if (clen > 0) memcpy(bundle + off + 12, r->turns[s].cmd, clen);
+        es_put_u32(bundle + off + 4, turns[s].peer_id);
+        es_put_u32(bundle + off + 8, turns[s].state_hash);
+        if (clen > 0) memcpy(bundle + off + 12, turns[s].cmd, clen);
         off += 12 + clen;
-        r->turns[s].submitted = 0;
+        turns[s].submitted = 0;
     }
 
     for (uint32_t s = 0; s < ES_MAX_ROOM_PLAYERS; ++s) {
@@ -432,7 +434,7 @@ static void handle_message(int pidx, uint16_t type, const uint8_t *data, uint32_
         es_put_u16(w + 4, 20u);
         es_put_u16(w + 6, (uint16_t)ES_MAX_ROOMS);
         es_put_u16(w + 8, g_udp_port);
-        es_put_u16(w + 10, ES_CAP_INVITE | ES_CAP_WATCH | ES_CAP_REMATCH);
+        es_put_u16(w + 10, ES_CAP_INVITE | ES_CAP_WATCH | ES_CAP_REMATCH | ES_CAP_TURN_WINDOW);
         send_msg(p, ES_MSG_WELCOME, w, 12u);
         break;
     }
@@ -662,7 +664,7 @@ static void handle_message(int pidx, uint16_t type, const uint8_t *data, uint32_
         }
         r->in_match = 1;
         r->current_tick = 0;
-        for (uint32_t s = 0; s < ES_MAX_ROOM_PLAYERS; ++s) r->turns[s].submitted = 0;
+        memset(r->turns, 0, sizeof(r->turns));
 
         uint32_t seed = (uint32_t)time(NULL) ^ (r->room_id * 2654435761u);
         uint16_t pcnt = room_player_count(r);
@@ -691,16 +693,22 @@ static void handle_message(int pidx, uint16_t type, const uint8_t *data, uint32_
         uint32_t tick = es_get_u32(data + 0);
         uint32_t shash = es_get_u32(data + 4);
         uint16_t clen = es_get_u16(data + 8);
-        if (tick != r->current_tick) return;
+        /* TCP submissions are contiguous per player. With no holes, the
+         * final submission for the current tick can release exactly one
+         * bundle. Never overwrite another turn or a prior submission. */
+        uint32_t ahead = tick - r->current_tick;
+        if (ahead >= ES_TURN_WINDOW) return;
+        if (ahead && !r->turns[(tick - 1u) % ES_TURN_WINDOW][p->slot].submitted) return;
         if (12u + clen > len || clen > ES_MAX_TURN_CMD) return;
 
-        es_turn_slot_t *ts = &r->turns[p->slot];
+        es_turn_slot_t *ts = &r->turns[tick % ES_TURN_WINDOW][p->slot];
+        if (ts->submitted) return;
         ts->submitted = 1;
         ts->peer_id = p->peer_id;
         ts->state_hash = shash;
         ts->cmd_len = clen;
         if (clen > 0) memcpy(ts->cmd, data + 12, clen);
-        try_flush_lockstep(p->room_idx);
+        if (!ahead) try_flush_lockstep(p->room_idx);
         break;
     }
 

@@ -59,6 +59,7 @@ int main(int argc, char **argv) {
     assert(wait_event(pc,  ES_EVT_CONNECTED, &ev) == 1);
     uint32_t pc_id = ev.u.connected.peer_id;
     assert(ev.u.connected.capabilities & ES_CAP_WATCH);
+    assert(ev.u.connected.capabilities & ES_CAP_TURN_WINDOW);
     assert(wait_event(ps4, ES_EVT_CONNECTED, &ev) == 1);
     uint32_t ps4_id = ev.u.connected.peer_id;
     printf("       OK: PC=peer#%u, PS4=peer#%u\n", pc_id, ps4_id);
@@ -126,7 +127,15 @@ int main(int argc, char **argv) {
         uint8_t ps4_cmd[4] = { 0x02, (uint8_t)tick, 0x30, 0x40 };
         uint32_t state_hash = es_fnv1a_32(&tick, sizeof(tick)) ^ seed;
 
-        assert(es_send_lockstep_turn(pc,  tick, state_hash, pc_cmd,  sizeof(pc_cmd)) == 0);
+        /* Fill the PC window before PS4 catches up. Exercise ring reuse
+         * and the final short batch without submitting turn 20 early. */
+        if (tick % ES_TURN_WINDOW == 0) {
+            for (uint32_t t = tick; t < tick + ES_TURN_WINDOW && t < 20; ++t) {
+                uint8_t cmd[4] = { 0x01, (uint8_t)t, 0x10, 0x20 };
+                uint32_t hash = es_fnv1a_32(&t, sizeof(t)) ^ seed;
+                assert(es_send_lockstep_turn(pc, t, hash, cmd, sizeof(cmd)) == 0);
+            }
+        }
         assert(es_send_lockstep_turn(ps4, tick, state_hash, ps4_cmd, sizeof(ps4_cmd)) == 0);
 
         es_event_t b_pc, b_ps4;

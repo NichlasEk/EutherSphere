@@ -12,6 +12,8 @@ extern "C" {
 #define ES_CAP_INVITE 1u
 #define ES_CAP_WATCH 2u
 #define ES_CAP_REMATCH 4u
+#define ES_CAP_TURN_WINDOW 8u
+#define ES_TURN_WINDOW 8u
 #define ES_CREATE_REMATCH 0x20u
 #define ES_CREATE_WATCHABLE 0x40u
 #define ES_CREATE_INVITE 0x80u
