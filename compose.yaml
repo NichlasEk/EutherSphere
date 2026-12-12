@@ -1,0 +1,8 @@
+services:
+  online:
+    build: .
+    ports: ["24443:24443/tcp"]
+    volumes: ["${ES_TLS_DIR:-./tls}:/tls:ro"]
+    read_only: true
+    cap_drop: [ALL]
+    restart: unless-stopped

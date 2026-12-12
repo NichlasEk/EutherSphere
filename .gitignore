@@ -3,3 +3,6 @@ build/
 *.a
 *.exe
 .DS_Store
+
+tls/
+__pycache__/
